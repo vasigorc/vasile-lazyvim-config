@@ -1,0 +1,490 @@
+-- Headless unit tests for lua/config/tlaplus.lua and tla.nvim contract.
+-- Run with: nvim --headless -u NONE -l tests/tlaplus_check_spec.lua
+
+local script_path = debug.getinfo(1, "S").source:sub(2)
+local repo_root = vim.fs.dirname(vim.fs.dirname(vim.fn.fnamemodify(script_path, ":p")))
+package.path = table.concat({
+  vim.fs.joinpath(repo_root, "lua", "?.lua"),
+  vim.fs.joinpath(repo_root, "lua", "?", "init.lua"),
+  package.path,
+}, ";")
+
+local tlaplus = require("config.tlaplus")
+
+local passed = 0
+local failed = 0
+
+local function test(name, fn)
+  local ok, err = pcall(fn)
+  if ok then
+    passed = passed + 1
+  else
+    failed = failed + 1
+    io.stderr:write(string.format("FAIL: %s\n  %s\n", name, tostring(err)))
+  end
+end
+
+local function assert_eq(actual, expected, label)
+  if actual ~= expected then
+    error(
+      string.format(
+        "%s\n  expected: %s\n  actual:   %s",
+        label or "mismatch",
+        vim.inspect(expected),
+        vim.inspect(actual)
+      ),
+      2
+    )
+  end
+end
+
+-- Helper deterministic escape function for pure tests.
+local function bracket_escape(s)
+  return "<" .. s .. ">"
+end
+
+-- 1. Pure helper tests
+test("is_nonempty rejects nil, empty, whitespace, and non-strings", function()
+  assert_eq(tlaplus.is_nonempty(nil), false)
+  assert_eq(tlaplus.is_nonempty(""), false)
+  assert_eq(tlaplus.is_nonempty("   "), false)
+  assert_eq(tlaplus.is_nonempty("\t\n "), false)
+  assert_eq(tlaplus.is_nonempty(123), false)
+  assert_eq(tlaplus.is_nonempty("a"), true)
+  assert_eq(tlaplus.is_nonempty("  tlc  "), true)
+end)
+
+test("has_check_cmd treats unset, empty, and whitespace-only as false", function()
+  assert_eq(tlaplus.has_check_cmd({}), false)
+  assert_eq(tlaplus.has_check_cmd({ NVIM_TLA_CHECK_CMD = "" }), false)
+  assert_eq(tlaplus.has_check_cmd({ NVIM_TLA_CHECK_CMD = "   \t  " }), false)
+  assert_eq(tlaplus.has_check_cmd({ NVIM_TLA_CHECK_CMD = "tlc" }), true)
+end)
+
+test("unicode_enabled is true only for exact '1'", function()
+  assert_eq(tlaplus.unicode_enabled({}), false)
+  assert_eq(tlaplus.unicode_enabled({ NVIM_TLA_UNICODE = "" }), false)
+  assert_eq(tlaplus.unicode_enabled({ NVIM_TLA_UNICODE = "0" }), false)
+  assert_eq(tlaplus.unicode_enabled({ NVIM_TLA_UNICODE = "false" }), false)
+  assert_eq(tlaplus.unicode_enabled({ NVIM_TLA_UNICODE = "true" }), false)
+  assert_eq(tlaplus.unicode_enabled({ NVIM_TLA_UNICODE = "2" }), false)
+  assert_eq(tlaplus.unicode_enabled({ NVIM_TLA_UNICODE = " 1 " }), false)
+  assert_eq(tlaplus.unicode_enabled({ NVIM_TLA_UNICODE = "1" }), true)
+end)
+
+test("build_tla_opts omits unset, empty, and whitespace values", function()
+  local opts = tlaplus.build_tla_opts({
+    NVIM_TLA_JAVA = "   ",
+    NVIM_TLA_TOOLS_JAR = "",
+  })
+  assert_eq(next(opts), nil)
+end)
+
+test("build_tla_opts normalizes paths and expands tilde", function()
+  local opts = tlaplus.build_tla_opts({
+    NVIM_TLA_JAVA = "  ~/bin/java  ",
+    NVIM_TLA_TOOLS_JAR = "~/tools/tla2tools.jar",
+  })
+  assert_eq(opts.java_executable, vim.env.HOME .. "/bin/java")
+  assert_eq(opts.tla2tools, vim.env.HOME .. "/tools/tla2tools.jar")
+end)
+
+test("resolve_jar uses explicit tla2tools or cache default", function()
+  assert_eq(tlaplus.resolve_jar({ tla2tools = "/opt/tla2tools.jar" }, "/cache"), "/opt/tla2tools.jar")
+  assert_eq(tlaplus.resolve_jar({}, "/cache"), "/cache/tla.nvim/tla2tools.jar")
+end)
+
+test("resolve_java prefers opts.java_executable, then JAVA_HOME, then nil", function()
+  assert_eq(tlaplus.resolve_java({ java_executable = "/usr/bin/java" }, { JAVA_HOME = "/opt/jdk" }), "/usr/bin/java")
+  assert_eq(tlaplus.resolve_java({}, { JAVA_HOME = "~/jdk" }), vim.env.HOME .. "/jdk/bin/java")
+  assert_eq(tlaplus.resolve_java({}, { JAVA_HOME = "   " }), nil)
+  assert_eq(tlaplus.resolve_java({}, {}), nil)
+end)
+
+-- 2. Pure build_check_cmd tests
+test("build_check_cmd appends -config {cfg} {spec} when {spec} is absent", function()
+  local cmd, paths =
+    tlaplus.build_check_cmd("java -cp /path/to/tla2tools.jar tlc2.TLC", "/tmp/specs/Foo.tla", bracket_escape)
+  assert_eq(cmd, "java -cp /path/to/tla2tools.jar tlc2.TLC -config </tmp/specs/Foo.cfg> </tmp/specs/Foo.tla>")
+  assert_eq(paths.spec, "/tmp/specs/Foo.tla")
+  assert_eq(paths.cfg, "/tmp/specs/Foo.cfg")
+  assert_eq(paths.dir, "/tmp/specs")
+end)
+
+test("build_check_cmd substitutes explicit {spec}, {cfg}, and {dir}", function()
+  local cmd = tlaplus.build_check_cmd("run --dir {dir} --cfg {cfg} {spec}", "/tmp/specs/DieHard.tla", bracket_escape)
+  assert_eq(cmd, "run --dir </tmp/specs> --cfg </tmp/specs/DieHard.cfg> </tmp/specs/DieHard.tla>")
+end)
+
+test("build_check_cmd does not append -config when {spec} is present without {cfg}", function()
+  local cmd = tlaplus.build_check_cmd("check-tool {spec}", "/tmp/specs/DieHard.tla", bracket_escape)
+  assert_eq(cmd, "check-tool </tmp/specs/DieHard.tla>")
+end)
+
+test("build_check_cmd replaces repeated placeholders", function()
+  local cmd = tlaplus.build_check_cmd("echo {spec} {spec} {cfg} {cfg}", "/tmp/a/M.tla", bracket_escape)
+  assert_eq(cmd, "echo </tmp/a/M.tla> </tmp/a/M.tla> </tmp/a/M.cfg> </tmp/a/M.cfg>")
+end)
+
+test("build_check_cmd preserves unknown braces and trims template whitespace", function()
+  local cmd = tlaplus.build_check_cmd("  tlc {spec} | awk '{print $1}' # {foo}  ", "/tmp/a/M.tla", bracket_escape)
+  assert_eq(cmd, "tlc </tmp/a/M.tla> | awk '{print $1}' # {foo}")
+end)
+
+test("build_check_cmd rejects unset, empty, or whitespace-only template", function()
+  for _, tpl in ipairs({ false, "", "   \t\n " }) do
+    local val = tpl == false and nil or tpl
+    local cmd, err = tlaplus.build_check_cmd(val, "/tmp/a/M.tla", bracket_escape)
+    assert_eq(cmd, nil)
+    assert(type(err) == "string" and err:find("NVIM_TLA_CHECK_CMD", 1, true), "expected clear error")
+  end
+end)
+
+test("build_check_cmd rejects empty or non-.tla paths", function()
+  for _, bad in ipairs({ "", "   ", "/tmp/a/M.txt", "/tmp/a/M.tla.bak" }) do
+    local cmd, err = tlaplus.build_check_cmd("tlc", bad, bracket_escape)
+    assert_eq(cmd, nil)
+    assert(type(err) == "string" and #err > 0, "expected error message for " .. vim.inspect(bad))
+  end
+end)
+
+test("build_check_cmd single-pass replacement handles special chars without double substitution", function()
+  local tricky_dir = "/tmp/dir with spaces 'q' \"dq\" $HOME %s {cfg} {spec} {dir}"
+  local tricky_spec = tricky_dir .. "/My Spec.tla"
+  local tricky_cfg = tricky_dir .. "/My Spec.cfg"
+  local cmd, paths = tlaplus.build_check_cmd("tool {dir} {cfg} {spec}", tricky_spec, bracket_escape)
+  assert_eq(paths.dir, tricky_dir)
+  assert_eq(paths.cfg, tricky_cfg)
+  assert_eq(paths.spec, tricky_spec)
+  assert_eq(cmd, string.format("tool <%s> <%s> <%s>", tricky_dir, tricky_cfg, tricky_spec))
+end)
+
+-- 3. Real /bin/sh -c round-trip tests
+local function with_sh(fn)
+  local prev_shell = vim.o.shell
+  vim.o.shell = "/bin/sh"
+  local ok, err = pcall(fn)
+  vim.o.shell = prev_shell
+  if not ok then
+    error(err, 0)
+  end
+end
+
+test("/bin/sh round-trip preserves tricky paths with explicit placeholders", function()
+  with_sh(function()
+    local tricky_dir = "/tmp/tla space 'single' \"double\" `bt` %s $HOME {cfg}"
+    local tricky_spec = tricky_dir .. "/Foo.bar.tla"
+    local tricky_cfg = tricky_dir .. "/Foo.bar.cfg"
+    local cmd = tlaplus.build_check_cmd("printf '%s\\n%s\\n%s\\n' {dir} {cfg} {spec}", tricky_spec)
+    local res = vim.system({ "/bin/sh", "-c", cmd }, { text = true }):wait()
+    assert_eq(res.code, 0, "sh exit code")
+    assert_eq(res.stdout, table.concat({ tricky_dir, tricky_cfg, tricky_spec }, "\n") .. "\n")
+  end)
+end)
+
+test("/bin/sh round-trip preserves tricky paths with auto-appended -config {cfg} {spec}", function()
+  with_sh(function()
+    local tricky_dir = "/tmp/tla space 'single' \"double\" `bt` %s $HOME {cfg}"
+    local tricky_spec = tricky_dir .. "/Foo.bar.tla"
+    local tricky_cfg = tricky_dir .. "/Foo.bar.cfg"
+    local cmd = tlaplus.build_check_cmd("printf '%s\\n'", tricky_spec)
+    local res = vim.system({ "/bin/sh", "-c", cmd }, { text = true }):wait()
+    assert_eq(res.code, 0, "sh exit code")
+    assert_eq(res.stdout, table.concat({ "-config", tricky_cfg, tricky_spec }, "\n") .. "\n")
+  end)
+end)
+
+test("/bin/sh round-trip resolves relative path and dotted filename", function()
+  with_sh(function()
+    local expected_spec = vim.fs.normalize(vim.fn.fnamemodify("specs/Foo.tla", ":p"), { expand_env = false })
+    local expected_cfg = expected_spec:gsub("%.tla$", ".cfg")
+    local cmd = tlaplus.build_check_cmd("printf '%s\\n%s\\n' {cfg} {spec}", "specs/Foo.tla")
+    local res = vim.system({ "/bin/sh", "-c", cmd }, { text = true }):wait()
+    assert_eq(res.code, 0, "sh exit code")
+    assert_eq(res.stdout, expected_cfg .. "\n" .. expected_spec .. "\n")
+  end)
+end)
+
+-- 4. wrap_tla_commands unit tests (fake package.loaded modules, restored after)
+local function with_fake_tla(fn)
+  local prev_tla = package.loaded["tla"]
+  local prev_install = package.loaded["tla.install"]
+  local prev_notify = vim.notify
+  local notifs = {}
+  vim.notify = function(msg, lvl, o)
+    table.insert(notifs, { msg = msg, lvl = lvl, o = o })
+  end
+  local ok, err = pcall(fn, notifs)
+  package.loaded["tla"] = prev_tla
+  package.loaded["tla.install"] = prev_install
+  vim.notify = prev_notify
+  if not ok then
+    error(err, 0)
+  end
+end
+
+test("wrap_tla_commands guards setup failure, missing custom/default jar, missing java, and reload", function()
+  local readable_file = vim.fn.fnamemodify(script_path, ":p")
+
+  -- 4a. Setup failure returns false and notifies ERROR
+  with_fake_tla(function(notifs)
+    local called = false
+    local fake_tla = {
+      check = function()
+        called = true
+      end,
+      translate = function()
+        called = true
+      end,
+    }
+    package.loaded["tla"] = fake_tla
+    package.loaded["tla.install"] = {
+      install_tla2tools = function()
+        error("HTTP 403")
+      end,
+    }
+    tlaplus.wrap_tla_commands({}, false, "boom")
+    assert_eq(fake_tla.check(), false)
+    assert_eq(fake_tla.translate(), false)
+    assert_eq(called, false)
+    assert_eq(#notifs, 2)
+    assert(notifs[1].msg:find("setup failed (boom)", 1, true), notifs[1].msg)
+    assert_eq(notifs[1].lvl, vim.log.levels.ERROR)
+    assert(notifs[2].msg:find(":TlaTranslate unavailable", 1, true), notifs[2].msg)
+
+    -- tla.install failure is caught and reported cleanly
+    package.loaded["tla.install"].install_tla2tools()
+    assert_eq(#notifs, 3)
+    assert(notifs[3].msg:find(":TlaInstall failed", 1, true), notifs[3].msg)
+    assert(notifs[3].msg:find("NVIM_TLA_TOOLS_JAR", 1, true), notifs[3].msg)
+  end)
+
+  -- 4b. Custom missing jar advises fixing NVIM_TLA_TOOLS_JAR (NOT :TlaInstall)
+  with_fake_tla(function(notifs)
+    local fake_tla = {
+      check = function() end,
+      translate = function() end,
+    }
+    package.loaded["tla"] = fake_tla
+    package.loaded["tla.install"] = { install_tla2tools = function() end }
+    tlaplus.wrap_tla_commands({ tla2tools = "/nonexistent/custom.jar", java_executable = "/bin/sh" }, true, nil)
+    assert_eq(fake_tla.translate(), false)
+    assert_eq(#notifs, 1)
+    assert(notifs[1].msg:find("Fix NVIM_TLA_TOOLS_JAR", 1, true), notifs[1].msg)
+    assert(not notifs[1].msg:find(":TlaInstall", 1, true), notifs[1].msg)
+  end)
+
+  -- 4c. Default missing jar suggests :TlaInstall
+  with_fake_tla(function(notifs)
+    local fake_tla = {
+      check = function() end,
+      translate = function() end,
+    }
+    package.loaded["tla"] = fake_tla
+    package.loaded["tla.install"] = { install_tla2tools = function() end }
+    local orig_stdpath = vim.fn.stdpath
+    vim.fn.stdpath = function(what)
+      if what == "cache" then
+        return "/nonexistent/cache"
+      end
+      return orig_stdpath(what)
+    end
+    local ok, err = pcall(function()
+      tlaplus.wrap_tla_commands({ java_executable = "/bin/sh" }, true, nil)
+      assert_eq(fake_tla.check(), false)
+    end)
+    vim.fn.stdpath = orig_stdpath
+    if not ok then
+      error(err, 0)
+    end
+    assert_eq(#notifs, 1)
+    assert(notifs[1].msg:find("run :TlaInstall", 1, true), notifs[1].msg)
+  end)
+
+  -- 4d. Missing Java with readable jar emits ERROR naming NVIM_TLA_JAVA and JAVA_HOME
+  with_fake_tla(function(notifs)
+    local fake_tla = {
+      check = function() end,
+      translate = function() end,
+    }
+    package.loaded["tla"] = fake_tla
+    package.loaded["tla.install"] = { install_tla2tools = function() end }
+    tlaplus.wrap_tla_commands({ tla2tools = readable_file, java_executable = "/nonexistent/java" }, true, nil)
+    assert_eq(fake_tla.check(), false)
+    assert_eq(#notifs, 1)
+    assert(notifs[1].msg:find("NVIM_TLA_JAVA", 1, true), notifs[1].msg)
+    assert(notifs[1].msg:find("JAVA_HOME", 1, true), notifs[1].msg)
+  end)
+
+  -- 4e. Idempotent on same table, re-wraps fresh table after reload, passes through when valid
+  with_fake_tla(function(notifs)
+    local calls = 0
+    local fake_tla = {
+      check = function()
+        calls = calls + 1
+        return true
+      end,
+      translate = function() end,
+    }
+    package.loaded["tla"] = fake_tla
+    package.loaded["tla.install"] = { install_tla2tools = function() end }
+    tlaplus.wrap_tla_commands({ tla2tools = readable_file, java_executable = "/bin/sh" }, true, nil)
+    local wrapped_fn = fake_tla.check
+    tlaplus.wrap_tla_commands({ tla2tools = readable_file, java_executable = "/bin/sh" }, true, nil)
+    assert_eq(fake_tla.check, wrapped_fn, "must not double-wrap same table")
+    assert_eq(fake_tla.check(), true)
+    assert_eq(calls, 1)
+    assert_eq(#notifs, 0)
+
+    -- Simulate :Lazy reload tla.nvim with a fresh module table
+    local fresh_tla = {
+      check = function() end,
+      translate = function() end,
+    }
+    package.loaded["tla"] = fresh_tla
+    tlaplus.wrap_tla_commands({ tla2tools = "/nonexistent/reloaded.jar", java_executable = "/bin/sh" }, true, nil)
+    assert_eq(fresh_tla._tlaplus_guarded, true)
+    assert_eq(fresh_tla.check(), false)
+    assert_eq(#notifs, 1)
+  end)
+end)
+
+-- 5. Plugin spec gate test
+test("lua/plugins/tlaplus.lua gates tlaplus-nvim-plugin on NVIM_TLA_UNICODE == '1'", function()
+  local plugin_spec_path = vim.fs.joinpath(repo_root, "lua", "plugins", "tlaplus.lua")
+  local prev_unicode = vim.env.NVIM_TLA_UNICODE
+  local prev_enable = vim.g.tlaplus_mappings_enable
+
+  local function has_unicode_spec(specs)
+    for _, s in ipairs(specs) do
+      if s[1] == "tlaplus-community/tlaplus-nvim-plugin" then
+        return s
+      end
+    end
+    return nil
+  end
+
+  local ok, err = pcall(function()
+    vim.env.NVIM_TLA_UNICODE = nil
+    local specs_unset = dofile(plugin_spec_path)
+    assert_eq(#specs_unset, 2, "expected 2 specs when unset")
+    assert_eq(has_unicode_spec(specs_unset), nil, "unicode plugin must be absent when unset")
+
+    vim.env.NVIM_TLA_UNICODE = "0"
+    local specs_zero = dofile(plugin_spec_path)
+    assert_eq(#specs_zero, 2, "expected 2 specs when '0'")
+    assert_eq(has_unicode_spec(specs_zero), nil, "unicode plugin must be absent when '0'")
+
+    vim.env.NVIM_TLA_UNICODE = "1"
+    local specs_on = dofile(plugin_spec_path)
+    assert_eq(#specs_on, 3, "expected 3 specs when '1'")
+    local unicode_spec = has_unicode_spec(specs_on)
+    assert(unicode_spec ~= nil, "unicode plugin must be present when '1'")
+
+    vim.g.tlaplus_mappings_enable = false
+    unicode_spec.init()
+    assert_eq(vim.g.tlaplus_mappings_enable, false, "init must not overwrite explicit false")
+
+    vim.g.tlaplus_mappings_enable = nil
+    unicode_spec.init()
+    assert_eq(vim.g.tlaplus_mappings_enable, true, "init must default nil to true")
+  end)
+
+  vim.env.NVIM_TLA_UNICODE = prev_unicode
+  vim.g.tlaplus_mappings_enable = prev_enable
+  if not ok then
+    error(err, 0)
+  end
+end)
+
+-- 6. Regression test: canceled/incomplete save must not run checker on stale file
+test("run_external_check aborts when silent update leaves buffer modified", function()
+  local tmp_dir = vim.fn.tempname()
+  vim.fn.mkdir(tmp_dir, "p")
+  local spec_file = vim.fs.joinpath(tmp_dir, "Sample.tla")
+  local cfg_file = vim.fs.joinpath(tmp_dir, "Sample.cfg")
+  vim.fn.writefile({ "---- MODULE Sample ----", "====" }, spec_file)
+  vim.fn.writefile({ "INIT Init", "NEXT Next" }, cfg_file)
+
+  local prev_check_cmd = vim.env.NVIM_TLA_CHECK_CMD
+  local prev_snacks = package.loaded["snacks"]
+  local prev_notify = vim.notify
+  local notifs = {}
+  local open_calls = 0
+  local buf = nil
+
+  local ok, err = pcall(function()
+    vim.env.NVIM_TLA_CHECK_CMD = "echo should-not-run"
+    vim.notify = function(msg, lvl, o)
+      table.insert(notifs, { msg = msg, lvl = lvl, o = o })
+    end
+    package.loaded["snacks"] = {
+      terminal = {
+        open = function()
+          open_calls = open_calls + 1
+          return {}
+        end,
+      },
+    }
+
+    vim.cmd("silent edit " .. vim.fn.fnameescape(spec_file))
+    buf = vim.api.nvim_get_current_buf()
+    vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "\\* dirty" })
+    assert_eq(vim.bo[buf].modified, true, "buffer should be modified before check")
+
+    -- Simulate a canceled confirm prompt or aborted write that does not throw
+    -- an error but leaves the buffer modified.
+    vim.api.nvim_create_autocmd("BufWriteCmd", {
+      buffer = buf,
+      callback = function() end,
+    })
+
+    local ran = tlaplus.run_external_check(buf)
+    assert_eq(ran, false, "run_external_check must return false when save leaves buffer modified")
+    assert_eq(open_calls, 0, "snacks.terminal.open must not be called on stale file")
+    assert_eq(#notifs, 1, "expected 1 ERROR notification")
+    assert_eq(notifs[1].lvl, vim.log.levels.ERROR)
+    assert(notifs[1].msg:find("Failed to save", 1, true), notifs[1].msg)
+    assert(notifs[1].msg:find("unsaved changes", 1, true), notifs[1].msg)
+  end)
+
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
+  vim.env.NVIM_TLA_CHECK_CMD = prev_check_cmd
+  package.loaded["snacks"] = prev_snacks
+  vim.notify = prev_notify
+  vim.fn.delete(tmp_dir, "rf")
+
+  if not ok then
+    error(err, 0)
+  end
+end)
+
+-- 7. Upstream contract test (User decision S-6)
+local contract_status = "skipped (tla.nvim not installed)"
+test("tla.nvim contract: require('tla.install').install_tla2tools is a function", function()
+  local lazy_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "lazy")
+  local tla_lua = vim.fs.joinpath(lazy_dir, "tla.nvim", "lua")
+  local plenary_lua = vim.fs.joinpath(lazy_dir, "plenary.nvim", "lua")
+  if vim.fn.isdirectory(tla_lua) == 0 then
+    return
+  end
+  package.path = table.concat({
+    vim.fs.joinpath(tla_lua, "?.lua"),
+    vim.fs.joinpath(tla_lua, "?", "init.lua"),
+    vim.fs.joinpath(plenary_lua, "?.lua"),
+    vim.fs.joinpath(plenary_lua, "?", "init.lua"),
+    package.path,
+  }, ";")
+  local ok, install = pcall(require, "tla.install")
+  assert(ok, "failed to require tla.install: " .. tostring(install))
+  assert_eq(type(install), "table", "tla.install must be a table")
+  assert_eq(type(install.install_tla2tools), "function", "tla.install.install_tla2tools must be a function")
+  contract_status = "verified (require('tla.install').install_tla2tools == function)"
+end)
+
+print(string.format("tlaplus_check_spec: %d passed, %d failed | contract: %s", passed, failed, contract_status))
+if failed > 0 then
+  vim.cmd("cq")
+end

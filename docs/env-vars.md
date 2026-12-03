@@ -30,6 +30,16 @@ reference: [`docs/plugins/codecompanion/`](plugins/codecompanion/README.md).
 - Optional replacement browser remote URL.
 - This lets local clones keep one remote while `gitbrowse` opens another browser URL.
 
+## TLA+
+
+TLA+ configuration and its environment variables have their own reference:
+[`docs/plugins/tlaplus/README.md`](plugins/tlaplus/README.md).
+
+- `NVIM_TLA_JAVA` — path to the `java` binary for `tla.nvim`.
+- `NVIM_TLA_TOOLS_JAR` — path to `tla2tools.jar` for `tla.nvim`.
+- `NVIM_TLA_UNICODE` — set to `1` to enable `tlaplus-nvim-plugin`.
+- `NVIM_TLA_CHECK_CMD` — external TLC check command replacing `tla.nvim`'s check.
+
 ## Public-config rules
 
 - Do not commit company-specific hostnames, repository remotes, proxy URLs, token commands, or literal tokens.

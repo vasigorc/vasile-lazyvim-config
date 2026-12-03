@@ -66,6 +66,13 @@ rbenv global 3.4.8
 gem install rubocop sonargraph
 ```
 
+- [Optional: for TLA+] External dependencies for tree-sitter highlighting and TLC model checking:
+  - **Java 21+** (minimum **Java 11**) to run `tla2tools.jar` via `tla.nvim` (configured via `JAVA_HOME` or `NVIM_TLA_JAVA`; `tla.nvim` does not fall back to `java` on `PATH` when both are unset).
+  - **`tree-sitter` CLI and a C compiler** to build the `tlaplus` tree-sitter parser.
+  - **`tla2tools.jar`**: install via `:TlaInstall` in Neovim (fetches the latest stable release to `~/.cache/nvim/tla.nvim/tla2tools.jar`), or download manually from [tlaplus/tlaplus releases](https://github.com/tlaplus/tlaplus/releases) and set `NVIM_TLA_TOOLS_JAR` (or `NVIM_TLA_CHECK_CMD`) if `:TlaInstall` fails (for example, GitHub API rate limits).
+  - **Unicode specs (`NVIM_TLA_UNICODE=1`)**: checking Unicode specs directly requires a Unicode-capable `tla2tools.jar` (1.8.0 pre-release/nightly or newer via `NVIM_TLA_TOOLS_JAR` or `NVIM_TLA_CHECK_CMD`), or [`tlauc`](https://github.com/tlaplus-community/tlauc) to convert Unicode specs back to ASCII.
+  - See [`docs/plugins/tlaplus/README.md`](docs/plugins/tlaplus/README.md) for full setup, keymaps, and `.env` configuration.
+
 ## How to use this setup
 
 Make sure that you have your [prerequistes](#prerequisites) and then follow the steps from [this page](http://www.lazyvim.org/installation).
