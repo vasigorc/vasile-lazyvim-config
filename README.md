@@ -71,6 +71,7 @@ gem install rubocop sonargraph
   - **`tree-sitter` CLI and a C compiler** to build the `tlaplus` tree-sitter parser.
   - **`tla2tools.jar`**: install via `:TlaInstall` in Neovim (fetches the latest stable release to `~/.cache/nvim/tla.nvim/tla2tools.jar`), or download manually from [tlaplus/tlaplus releases](https://github.com/tlaplus/tlaplus/releases) and set `NVIM_TLA_TOOLS_JAR` (or `NVIM_TLA_CHECK_CMD`) if `:TlaInstall` fails (for example, GitHub API rate limits).
   - **Unicode specs (`NVIM_TLA_UNICODE=1`)**: checking Unicode specs directly requires a Unicode-capable `tla2tools.jar` (1.8.0 pre-release/nightly or newer via `NVIM_TLA_TOOLS_JAR` or `NVIM_TLA_CHECK_CMD`), or [`tlauc`](https://github.com/tlaplus-community/tlauc) to convert Unicode specs back to ASCII.
+  - **`tlafmt` (optional)**: install via `cargo install tlafmt` (<https://github.com/domodwyer/tlafmt>); when on `PATH`, `conform.nvim` formats `.tla` buffers automatically.
   - See [`docs/plugins/tlaplus/README.md`](docs/plugins/tlaplus/README.md) for full setup, keymaps, and `.env` configuration.
 
 ## How to use this setup

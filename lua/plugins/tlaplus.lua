@@ -37,6 +37,10 @@ local specs = {
         require("config.tlaplus").run_external_check()
       end, { desc = "Check TLA+ model with NVIM_TLA_CHECK_CMD" })
 
+      vim.api.nvim_create_user_command("TlaInitCfg", function(cmd_opts)
+        require("config.tlaplus").init_cfg(0, { force = cmd_opts.bang })
+      end, { bang = true, desc = "Create (or open) sibling .cfg for current TLA+ spec" })
+
       vim.api.nvim_create_autocmd("FileType", {
         group = vim.api.nvim_create_augroup("tlaplus_treesitter", { clear = true }),
         pattern = "tla",
@@ -165,6 +169,24 @@ local specs = {
       end
     end,
   },
+  {
+    "stevearc/conform.nvim",
+    optional = true,
+    opts = {
+      formatters_by_ft = {
+        tla = function()
+          return vim.fn.executable("tlafmt") == 1 and { "tlafmt" } or {}
+        end,
+      },
+      formatters = {
+        tlafmt = {
+          command = "tlafmt",
+          args = { "--stdin" },
+          stdin = true,
+        },
+      },
+    },
+  },
 }
 
 if require("config.tlaplus").unicode_enabled() then
@@ -175,6 +197,9 @@ if require("config.tlaplus").unicode_enabled() then
     init = function()
       if vim.g.tlaplus_mappings_enable == nil then
         vim.g.tlaplus_mappings_enable = true
+      end
+      if vim.g.tlaplus_mappings_use_abbrev == nil then
+        vim.g.tlaplus_mappings_use_abbrev = true
       end
     end,
     config = function()

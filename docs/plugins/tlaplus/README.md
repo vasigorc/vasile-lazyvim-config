@@ -19,6 +19,10 @@ See also [`docs/env-vars.md`](../../env-vars.md) and [`.env.sample`](../../../.e
   `NVIM_TLA_UNICODE=1`, lazy-loaded on filetype `tla`. Adds buffer-local insert
   mappings for around 80 Unicode TLA+ symbols (such as `\in` → `∈`, `\A` → `∀`,
   `<=>` → `⇔`, `==` → `≜`).
+  Defaults to Vim insert-mode abbreviations (`vim.g.tlaplus_mappings_use_abbrev = true`),
+  so symbols expand on Space or Enter instead of racing against `timeoutlen`.
+- **`conform.nvim` + `tlafmt`** — formats `tla` buffers via `tlafmt --stdin`
+  whenever `tlafmt` is found on `PATH` (silently skipped when not installed).
 
 ## Prerequisites
 
@@ -42,6 +46,9 @@ See also [`docs/env-vars.md`](../../env-vars.md) and [`.env.sample`](../../../.e
   or `NVIM_TLA_CHECK_CMD` at it, since `:TlaInstall` fetches `releases/latest`,
   which is ASCII-only prior to 1.8.0). Otherwise, install `tlauc` to convert
   Unicode specs back to ASCII before checking.
+- **`tlafmt` (optional)**: <https://github.com/domodwyer/tlafmt> (install with
+  `cargo install tlafmt`). When on `PATH`, `conform.nvim` formats `.tla`
+  buffers automatically on save / `<leader>cf`.
 
 ## Environment variables
 
@@ -111,8 +118,9 @@ Notes:
 
 | Key / Command         | Scope         | Behavior                                                                                                                                                              |
 | --------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<localleader>c`      | `tla` buffers | Saves the buffer if modified, verifies the sibling `.cfg` file is readable, then runs `NVIM_TLA_CHECK_CMD` when set or `:TlaCheck` otherwise (`<localleader>` is `\`). |
-| `:TlaCheckCmd`        | Global        | Saves the buffer if modified, verifies the sibling `.cfg` file is readable, and runs `NVIM_TLA_CHECK_CMD` in a bottom `Snacks.terminal` split (`cwd` = spec dir, replaces any previous check terminal, keeps focus in the spec buffer). Warns and exits early if `NVIM_TLA_CHECK_CMD` is unset. |
+| `<localleader>c`      | `tla` buffers | Saves the buffer if modified, ensures the sibling `.cfg` file exists (prompting to scaffold one if missing), then runs `NVIM_TLA_CHECK_CMD` when set or `:TlaCheck` otherwise (`<localleader>` is `\`). |
+| `:TlaCheckCmd`        | Global        | Saves the buffer if modified, ensures the sibling `.cfg` file exists (prompting to scaffold one if missing), and runs `NVIM_TLA_CHECK_CMD` in a bottom `Snacks.terminal` split (`cwd` = spec dir, replaces any previous check terminal, keeps focus in the spec buffer). Warns and exits early if `NVIM_TLA_CHECK_CMD` is unset. |
+| `:TlaInitCfg[!]`      | Global        | Generates a starter sibling `<Module>.cfg` from the current `.tla` buffer (`SPECIFICATION Spec` or `INIT Init` / `NEXT Next`, plus commented `CONSTANTS` and `TypeOK`/`TypeInvariant` hints) and opens it in a split. If `.cfg` already exists, opens it without overwriting unless `!` is passed. |
 | `:TlaCheck`           | `tla.nvim`    | Runs TLC via `tla.nvim` directly (does not auto-save or pre-check `.cfg`). Reports a clear error if Java or `tla2tools.jar` is missing.                               |
 | `:TlaTranslate`       | `tla.nvim`    | Translates PlusCal in the current `.tla` file. Reports a clear error if Java or `tla2tools.jar` is missing.                                                           |
 | `:TlaInstall`         | `tla.nvim`    | Downloads `tla2tools.jar` into `~/.cache/nvim/tla.nvim/tla2tools.jar`.                                                                                                |
@@ -121,16 +129,23 @@ Notes:
 | `:TlaMappingsEnable`  | Unicode only  | Enables automatic Unicode mappings for newly opened `.tla` files.                                                                                                     |
 | `:TlaMappingsDisable` | Unicode only  | Disables automatic Unicode mappings for newly opened `.tla` files.                                                                                                    |
 
-Unicode globals (when `NVIM_TLA_UNICODE=1`): `vim.g.tlaplus_mappings_enable`
-defaults to `true` (if unset) so newly opened `.tla` files receive mappings
-automatically; set `vim.g.tlaplus_mappings_use_abbrev = true` to use Vim
-abbreviations instead of insert-mode keymaps.
+Unicode globals (when `NVIM_TLA_UNICODE=1`):
+
+- `vim.g.tlaplus_mappings_enable` defaults to `true` (if unset) so newly opened
+  `.tla` files receive mappings automatically.
+- `vim.g.tlaplus_mappings_use_abbrev` defaults to `true` (if unset), using Vim
+  insert abbreviations (`iabbrev`) that expand on Space or Enter instead of
+  immediate insert-mode keymaps (which otherwise race against LazyVim's
+  `timeoutlen = 300`). In abbreviation mode, use `\lor` for `∨` (`\/` does not
+  expand under Vim's `iskeyword` rules) and note that `mini.pairs` intercepts
+  `[]`; set `vim.g.tlaplus_mappings_use_abbrev = false` before plugins load if
+  you prefer immediate insert-mode mappings.
 
 ## Checking a model without the TLA+ Toolbox
 
-Place a sibling `.cfg` file next to your `.tla` module with `INIT`, `NEXT`, and
-optional `INVARIANT` lines.
-
+Run `:TlaInitCfg` (or press `<localleader>c` and accept the missing-`.cfg`
+prompt) to scaffold a sibling `.cfg` file next to your `.tla` module, or create
+one manually with `INIT`, `NEXT`, and optional `INVARIANT` lines.
 `Counter.tla`:
 
 ```tla

@@ -350,14 +350,15 @@ test("wrap_tla_commands guards setup failure, missing custom/default jar, missin
 end)
 
 -- 5. Plugin spec gate test
-test("lua/plugins/tlaplus.lua gates tlaplus-nvim-plugin on NVIM_TLA_UNICODE == '1'", function()
+test("lua/plugins/tlaplus.lua gates tlaplus-nvim-plugin on NVIM_TLA_UNICODE == '1' and configures conform", function()
   local plugin_spec_path = vim.fs.joinpath(repo_root, "lua", "plugins", "tlaplus.lua")
   local prev_unicode = vim.env.NVIM_TLA_UNICODE
   local prev_enable = vim.g.tlaplus_mappings_enable
+  local prev_abbrev = vim.g.tlaplus_mappings_use_abbrev
 
-  local function has_unicode_spec(specs)
+  local function find_spec(specs, name)
     for _, s in ipairs(specs) do
-      if s[1] == "tlaplus-community/tlaplus-nvim-plugin" then
+      if s[1] == name then
         return s
       end
     end
@@ -367,31 +368,52 @@ test("lua/plugins/tlaplus.lua gates tlaplus-nvim-plugin on NVIM_TLA_UNICODE == '
   local ok, err = pcall(function()
     vim.env.NVIM_TLA_UNICODE = nil
     local specs_unset = dofile(plugin_spec_path)
-    assert_eq(#specs_unset, 2, "expected 2 specs when unset")
-    assert_eq(has_unicode_spec(specs_unset), nil, "unicode plugin must be absent when unset")
+    assert_eq(#specs_unset, 3, "expected 3 specs when unset")
+    assert_eq(
+      find_spec(specs_unset, "tlaplus-community/tlaplus-nvim-plugin"),
+      nil,
+      "unicode plugin must be absent when unset"
+    )
+
+    local conform_spec = find_spec(specs_unset, "stevearc/conform.nvim")
+    assert(conform_spec ~= nil, "conform.nvim spec must be present")
+    assert_eq(conform_spec.optional, true, "conform.nvim spec must be optional")
+    assert_eq(type(conform_spec.opts.formatters_by_ft.tla), "function", "tla formatter must check PATH dynamically")
+    assert_eq(conform_spec.opts.formatters.tlafmt.command, "tlafmt")
+    assert_eq(conform_spec.opts.formatters.tlafmt.stdin, true)
+    assert_eq(conform_spec.opts.formatters.tlafmt.args[1], "--stdin")
 
     vim.env.NVIM_TLA_UNICODE = "0"
     local specs_zero = dofile(plugin_spec_path)
-    assert_eq(#specs_zero, 2, "expected 2 specs when '0'")
-    assert_eq(has_unicode_spec(specs_zero), nil, "unicode plugin must be absent when '0'")
+    assert_eq(#specs_zero, 3, "expected 3 specs when '0'")
+    assert_eq(
+      find_spec(specs_zero, "tlaplus-community/tlaplus-nvim-plugin"),
+      nil,
+      "unicode plugin must be absent when '0'"
+    )
 
     vim.env.NVIM_TLA_UNICODE = "1"
     local specs_on = dofile(plugin_spec_path)
-    assert_eq(#specs_on, 3, "expected 3 specs when '1'")
-    local unicode_spec = has_unicode_spec(specs_on)
+    assert_eq(#specs_on, 4, "expected 4 specs when '1'")
+    local unicode_spec = find_spec(specs_on, "tlaplus-community/tlaplus-nvim-plugin")
     assert(unicode_spec ~= nil, "unicode plugin must be present when '1'")
 
     vim.g.tlaplus_mappings_enable = false
+    vim.g.tlaplus_mappings_use_abbrev = false
     unicode_spec.init()
     assert_eq(vim.g.tlaplus_mappings_enable, false, "init must not overwrite explicit false")
+    assert_eq(vim.g.tlaplus_mappings_use_abbrev, false, "init must not overwrite explicit abbrev false")
 
     vim.g.tlaplus_mappings_enable = nil
+    vim.g.tlaplus_mappings_use_abbrev = nil
     unicode_spec.init()
-    assert_eq(vim.g.tlaplus_mappings_enable, true, "init must default nil to true")
+    assert_eq(vim.g.tlaplus_mappings_enable, true, "init must default nil enable to true")
+    assert_eq(vim.g.tlaplus_mappings_use_abbrev, true, "init must default nil abbrev to true")
   end)
 
   vim.env.NVIM_TLA_UNICODE = prev_unicode
   vim.g.tlaplus_mappings_enable = prev_enable
+  vim.g.tlaplus_mappings_use_abbrev = prev_abbrev
   if not ok then
     error(err, 0)
   end
@@ -460,6 +482,301 @@ test("run_external_check aborts when silent update leaves buffer modified", func
     error(err, 0)
   end
 end)
+
+-- 6b. Model config scaffolding tests (generate_cfg, init_cfg, missing .cfg prompt)
+test("generate_cfg detects Init/Next without Spec", function()
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Simple ----",
+    "EXTENDS Integers",
+    "VARIABLES i, pc",
+    'Init == (pc = "start") /\\ (i = 0)',
+    "Next == i' = i + 1",
+    "====",
+  })
+  assert_eq(body, "INIT Init\nNEXT Next")
+  assert_eq(meta.has_spec, false)
+  assert_eq(meta.has_init, true)
+  assert_eq(meta.has_next, true)
+  assert_eq(#meta.constants, 0)
+  assert_eq(meta.ready_to_check, true)
+end)
+
+test("generate_cfg prefers Spec, supports Unicode defs, constants, invariants, and ignores comments", function()
+  local body, meta = tlaplus.generate_cfg({
+    "Preamble ignored before MODULE header: Init == bogus",
+    "---- MODULE Counter ----",
+    "EXTENDS Naturals",
+    "(* (* nested comment CONSTANT Ignored *)",
+    "   --algorithm Foo { Init == fake }",
+    "*)",
+    "CONSTANTS",
+    "  \\* number of steps",
+    "  Max,",
+    "  Op(_, _)",
+    "CONSTANT Extra, Max",
+    "VARIABLES count",
+    "LOCAL Spec == ignored",
+    "Init ≜ count = 0",
+    "Next ==",
+    "  count' = count + 1",
+    "TypeOK ≜ count ∈ 0..Max",
+    "Spec ≜ Init ∧ □[Next]_count",
+    "====",
+    "CONSTANT AfterModuleEnd",
+  })
+  assert_eq(meta.has_spec, true)
+  assert_eq(meta.has_init, true)
+  assert_eq(meta.has_next, true)
+  assert_eq(#meta.constants, 3)
+  assert_eq(meta.constants[1], "Max")
+  assert_eq(meta.constants[2], "Op")
+  assert_eq(meta.constants[3], "Extra")
+  assert_eq(#meta.invariants, 1)
+  assert_eq(meta.invariants[1], "TypeOK")
+  assert_eq(meta.ready_to_check, false)
+  assert_eq(
+    body,
+    table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "\\* CONSTANTS",
+      "\\*   Max = ...",
+      "\\*   Op = ...",
+      "\\*   Extra = ...",
+      "",
+      "\\* INVARIANT TypeOK",
+    }, "\n")
+  )
+end)
+
+test("generate_cfg marks empty or custom-named specs as not ready_to_check", function()
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Empty ----",
+    "====",
+  })
+  assert_eq(meta.has_spec, false)
+  assert_eq(meta.has_init, false)
+  assert_eq(meta.has_next, false)
+  assert_eq(meta.ready_to_check, false)
+  assert_eq(body, "\\* SPECIFICATION Spec\nINIT Init\nNEXT Next")
+end)
+
+test("init_cfg creates sibling .cfg, respects existing file unless force=true", function()
+  local tmp_dir = vim.fn.tempname()
+  vim.fn.mkdir(tmp_dir, "p")
+  local spec_file = vim.fs.joinpath(tmp_dir, "Demo.tla")
+  local cfg_file = vim.fs.joinpath(tmp_dir, "Demo.cfg")
+  vim.fn.writefile({
+    "---- MODULE Demo ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "====",
+  }, spec_file)
+
+  local prev_notify = vim.notify
+  local notifs = {}
+  local buf = nil
+
+  local ok, err = pcall(function()
+    vim.notify = function(msg, lvl, o)
+      table.insert(notifs, { msg = msg, lvl = lvl, o = o })
+    end
+
+    vim.cmd("silent edit " .. vim.fn.fnameescape(spec_file))
+    buf = vim.api.nvim_get_current_buf()
+
+    local paths, meta = tlaplus.init_cfg(buf, { open = false })
+    assert(paths ~= nil, "init_cfg should return paths")
+    assert(meta ~= nil and meta.ready_to_check == true, "Demo.tla should be ready_to_check")
+    assert_eq(vim.fn.filereadable(cfg_file), 1, "Demo.cfg should be created")
+    assert_eq(table.concat(vim.fn.readfile(cfg_file), "\n"), "INIT Init\nNEXT Next")
+
+    -- Modify cfg and verify force=false preserves it
+    vim.fn.writefile({ "INIT CustomInit", "NEXT CustomNext" }, cfg_file)
+    local paths2, meta2 = tlaplus.init_cfg(buf, { open = false, force = false })
+    assert(paths2 ~= nil, "existing cfg should still return paths")
+    assert_eq(meta2, nil, "existing cfg without force should not rewrite")
+    assert_eq(table.concat(vim.fn.readfile(cfg_file), "\n"), "INIT CustomInit\nNEXT CustomNext")
+
+    -- Verify force=true overwrites it
+    local paths3, meta3 = tlaplus.init_cfg(buf, { open = false, force = true })
+    assert(paths3 ~= nil and meta3 ~= nil, "force=true should regenerate cfg")
+    assert_eq(table.concat(vim.fn.readfile(cfg_file), "\n"), "INIT Init\nNEXT Next")
+  end)
+
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
+  vim.notify = prev_notify
+  vim.fn.delete(tmp_dir, "rf")
+
+  if not ok then
+    error(err, 0)
+  end
+end)
+
+test("run_external_check prompts on missing .cfg and can scaffold+run or cancel", function()
+  local tmp_dir = vim.fn.tempname()
+  vim.fn.mkdir(tmp_dir, "p")
+  local spec_file = vim.fs.joinpath(tmp_dir, "Prompted.tla")
+  local cfg_file = vim.fs.joinpath(tmp_dir, "Prompted.cfg")
+  vim.fn.writefile({
+    "---- MODULE Prompted ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "====",
+  }, spec_file)
+
+  local prev_check_cmd = vim.env.NVIM_TLA_CHECK_CMD
+  local prev_snacks = package.loaded["snacks"]
+  local prev_notify = vim.notify
+  local notifs = {}
+  local open_calls = 0
+  local buf = nil
+
+  local ok, err = pcall(function()
+    vim.env.NVIM_TLA_CHECK_CMD = "echo fake-tlc"
+    vim.notify = function(msg, lvl, o)
+      table.insert(notifs, { msg = msg, lvl = lvl, o = o })
+    end
+    package.loaded["snacks"] = {
+      terminal = {
+        open = function()
+          open_calls = open_calls + 1
+          return {}
+        end,
+      },
+    }
+
+    vim.cmd("silent edit " .. vim.fn.fnameescape(spec_file))
+    buf = vim.api.nvim_get_current_buf()
+
+    -- Headless fallback (no UI, no prompt): errors and mentions :TlaInitCfg
+    local headless_ran = tlaplus.run_external_check(buf)
+    assert_eq(headless_ran, false)
+    assert_eq(open_calls, 0)
+    assert_eq(vim.fn.filereadable(cfg_file), 0)
+    assert(notifs[#notifs].msg:find(":TlaInitCfg", 1, true), notifs[#notifs].msg)
+
+    -- Cancel choice creates nothing and runs nothing
+    local cancel_ran = tlaplus.run_external_check(buf, {
+      prompt = function(items, _, on_choice)
+        assert_eq(items[1], "Create .cfg and run TLC")
+        on_choice("Cancel")
+      end,
+    })
+    assert_eq(cancel_ran, false)
+    assert_eq(open_calls, 0)
+    assert_eq(vim.fn.filereadable(cfg_file), 0)
+
+    -- Create + run choice writes cfg and launches TLC
+    local created_ran = tlaplus.run_external_check(buf, {
+      prompt = function(items, _, on_choice)
+        assert_eq(items[1], "Create .cfg and run TLC")
+        on_choice(items[1])
+      end,
+    })
+    assert_eq(created_ran, true)
+    assert_eq(open_calls, 1)
+    assert_eq(vim.fn.filereadable(cfg_file), 1)
+  end)
+
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
+  vim.env.NVIM_TLA_CHECK_CMD = prev_check_cmd
+  package.loaded["snacks"] = prev_snacks
+  vim.notify = prev_notify
+  vim.fn.delete(tmp_dir, "rf")
+
+  if not ok then
+    error(err, 0)
+  end
+end)
+
+test(
+  "run_external_check only offers edit (not run) when spec has CONSTANTS, and never overwrites unreadable cfg",
+  function()
+    local tmp_dir = vim.fn.tempname()
+    vim.fn.mkdir(tmp_dir, "p")
+    local spec_file = vim.fs.joinpath(tmp_dir, "WithConst.tla")
+    local cfg_file = vim.fs.joinpath(tmp_dir, "WithConst.cfg")
+    vim.fn.writefile({
+      "---- MODULE WithConst ----",
+      "CONSTANT N",
+      "VARIABLE x",
+      "Init == x = 0",
+      "Next == x' = (x + 1) % N",
+      "====",
+    }, spec_file)
+
+    local prev_check_cmd = vim.env.NVIM_TLA_CHECK_CMD
+    local prev_snacks = package.loaded["snacks"]
+    local prev_notify = vim.notify
+    local notifs = {}
+    local open_calls = 0
+    local buf = nil
+
+    local ok, err = pcall(function()
+      vim.env.NVIM_TLA_CHECK_CMD = "echo fake-tlc"
+      vim.notify = function(msg, lvl, o)
+        table.insert(notifs, { msg = msg, lvl = lvl, o = o })
+      end
+      package.loaded["snacks"] = {
+        terminal = {
+          open = function()
+            open_calls = open_calls + 1
+            return {}
+          end,
+        },
+      }
+
+      vim.cmd("silent edit " .. vim.fn.fnameescape(spec_file))
+      buf = vim.api.nvim_get_current_buf()
+
+      -- With CONSTANT present, prompt omits "Create .cfg and run TLC"
+      local seen_items = nil
+      local ran = tlaplus.run_external_check(buf, {
+        prompt = function(items, _, on_choice)
+          seen_items = items
+          on_choice("Cancel")
+        end,
+      })
+      assert_eq(ran, false)
+      assert_eq(open_calls, 0)
+      assert(seen_items ~= nil)
+      assert_eq(#seen_items, 2)
+      assert_eq(seen_items[1], "Create .cfg and open for editing")
+      assert_eq(seen_items[2], "Cancel")
+
+      -- If cfg path exists as a directory (unreadable), fail without prompting
+      vim.fn.mkdir(cfg_file, "p")
+      local prompted = false
+      local dir_ran = tlaplus.run_external_check(buf, {
+        prompt = function()
+          prompted = true
+        end,
+      })
+      assert_eq(dir_ran, false)
+      assert_eq(prompted, false, "must not prompt when cfg path already exists but is unreadable")
+      assert_eq(notifs[#notifs].lvl, vim.log.levels.ERROR)
+    end)
+
+    if buf and vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+    vim.env.NVIM_TLA_CHECK_CMD = prev_check_cmd
+    package.loaded["snacks"] = prev_snacks
+    vim.notify = prev_notify
+    vim.fn.delete(tmp_dir, "rf")
+
+    if not ok then
+      error(err, 0)
+    end
+  end
+)
 
 -- 7. Upstream contract test (User decision S-6)
 local contract_status = "skipped (tla.nvim not installed)"
