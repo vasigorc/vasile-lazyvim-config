@@ -33,6 +33,9 @@ return {
   {
     "mason-org/mason.nvim",
     opts = function(_, opts)
+      -- Put Mason's bin dir last on PATH, so tool versions that the project
+      -- environment provides win. Mason's copies are only a fallback.
+      opts.PATH = "append"
       opts.ensure_installed = opts.ensure_installed or {}
       vim.list_extend(opts.ensure_installed, {
         "eslint-lsp",
