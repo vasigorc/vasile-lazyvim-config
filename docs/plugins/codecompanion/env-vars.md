@@ -19,6 +19,13 @@ wins over `.env`, so a machine that already exports these behaves unchanged.
 - Overrides the model within the chosen adapter. Must be a model that adapter
   knows (see its `schema.model.choices`). Unset uses the adapter's default.
 - With `CC_DEFAULT_ADAPTER=claude_code`, use the Claude Code form: `opus` or `sonnet`.
+- With `CC_DEFAULT_ADAPTER=pi`, use `<provider>/<model>` (e.g. `google/gemini-2.5-pro`).
+
+`CC_DEFAULT_THINKING_LEVEL`
+
+- Optional default thinking level for ACP adapters that expose the `thought_level`
+  session config option (e.g. `pi`: `off`, `minimal`, `low`, `medium`, `high`,
+  `xhigh`). Unset leaves the agent's own default.
 
 `CC_INLINE_ADAPTER` / `CC_INLINE_MODEL`
 

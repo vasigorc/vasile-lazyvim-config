@@ -38,6 +38,8 @@ configured for, and authenticates itself (`pi` config / `pi-acp --terminal-login
 so the adapter injects no token. Project skills, prompts and `CLAUDE.md` are
 loaded by `pi` itself. Because the adapter reads no secrets, it is safe to keep
 in a public config. Binary override: `CC_PI_ACP_CMD`.
+Model selection uses Pi's `<provider>/<model>` form (e.g. `CC_DEFAULT_MODEL=google/gemini-2.5-pro`),
+and `CC_DEFAULT_THINKING_LEVEL` sets the session `thought_level` (e.g. `high`).
 
 Requires **pi-acp 0.0.33 or newer** with **Pi 0.80.4 or newer**. Pi 0.80.4
 added `agent_settled` because `agent_end` can precede an automatic retry,

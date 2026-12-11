@@ -56,6 +56,13 @@ return {
       default_adapter = (model and model ~= "") and { name = name, model = model } or name
     end
 
+    -- Optional default thinking level for ACP adapters exposing `thought_level`
+    -- (e.g. pi: off, minimal, low, medium, high, xhigh). Unset keeps the agent's default.
+    local default_thinking_level = os.getenv("CC_DEFAULT_THINKING_LEVEL")
+    if default_thinking_level == "" then
+      default_thinking_level = nil
+    end
+
     -- History title generation runs a separate cheap request; also env-driven so
     -- it doesn't hit a provider with no balance. Defaults to claude_proxy/haiku.
     local title_adapter = os.getenv("CC_TITLE_ADAPTER")
@@ -316,12 +323,20 @@ return {
             -- that key over the subscription login, so an inherited key would
             -- bill API credits. See docs/plugins/codecompanion/acp-support.md.
             local strip = { "env", "-u", "ANTHROPIC_API_KEY", "-u", "ANTHROPIC_AUTH_TOKEN" }
-            return require("codecompanion.adapters").extend("claude_code", {
+            local opts = {
               commands = {
                 default = vim.list_extend(vim.deepcopy(strip), { cmd }),
                 yolo = vim.list_extend(vim.deepcopy(strip), { cmd, "--yolo" }),
               },
-            })
+            }
+            if default_thinking_level then
+              opts.defaults = {
+                session_config_options = {
+                  thought_level = default_thinking_level,
+                },
+              }
+            end
+            return require("codecompanion.adapters").extend("claude_code", opts)
           end,
 
           -- Pi (the pi coding agent) over ACP, via the `pi-acp` bridge (spawns
@@ -346,6 +361,9 @@ return {
               defaults = {
                 mcpServers = {},
                 timeout = 20000,
+                session_config_options = default_thinking_level and {
+                  thought_level = default_thinking_level,
+                } or nil,
               },
               parameters = {
                 protocolVersion = 1,
