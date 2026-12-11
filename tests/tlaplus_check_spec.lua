@@ -382,6 +382,10 @@ test("lua/plugins/tlaplus.lua gates tlaplus-nvim-plugin on NVIM_TLA_UNICODE == '
     assert_eq(conform_spec.opts.formatters.tlafmt.command, "tlafmt")
     assert_eq(conform_spec.opts.formatters.tlafmt.stdin, true)
     assert_eq(conform_spec.opts.formatters.tlafmt.args[1], "--stdin")
+    assert_eq(type(conform_spec.opts.formatters.tla_align_def), "table", "tla_align_def formatter must be defined")
+    assert_eq(type(conform_spec.opts.formatters.tla_align_def.format), "function")
+    local fmt_list = conform_spec.opts.formatters_by_ft.tla()
+    assert_eq(fmt_list[#fmt_list], "tla_align_def", "tla_align_def must run last for tla buffers")
 
     vim.env.NVIM_TLA_UNICODE = "0"
     local specs_zero = dofile(plugin_spec_path)
@@ -799,6 +803,362 @@ test("tla.nvim contract: require('tla.install').install_tla2tools is a function"
   assert_eq(type(install), "table", "tla.install must be a table")
   assert_eq(type(install.install_tla2tools), "function", "tla.install.install_tla2tools must be a function")
   contract_status = "verified (require('tla.install').install_tla2tools == function)"
+end)
+
+-- 8. Definition alignment formatter tests (align_definitions)
+test("align_definitions handles nil, empty, and definition-free input", function()
+  assert_eq(#tlaplus.align_definitions(nil), 0)
+  assert_eq(#tlaplus.align_definitions({}), 0)
+  local no_defs = { "---- MODULE Empty ----", "EXTENDS Integers", "====" }
+  assert_eq(table.concat(tlaplus.align_definitions(no_defs), "\n"), table.concat(no_defs, "\n"))
+end)
+
+local function has_tlaplus_parser()
+  return pcall(vim.treesitter.get_string_parser, "---- MODULE P ----\n====", "tlaplus")
+end
+
+test("align_definitions aligns whole module, inlines bullet lists, and ignores strings/comments", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local input = {
+    "---- MODULE Sample ----",
+    "EXTENDS Integers",
+    "VARIABLES x, y",
+    "",
+    'Init == (x = 0) /\\ (y = 0)',
+    "",
+    "LongerName(a, b) == a + b",
+    "",
+    "Pick ==",
+    "    /\\ x' = 1",
+    "    /\\ y' = 2",
+    "",
+    "LOCAL Helper == 42",
+    "M == INSTANCE Integers",
+    "THEOREM T == x = x",
+    '\\* comment == not a def',
+    'Str == "a == b"',
+    "====",
+  }
+  local expected = {
+    "---- MODULE Sample ----",
+    "EXTENDS Integers",
+    "VARIABLES x, y",
+    "",
+    'Init             == (x = 0) /\\ (y = 0)',
+    "",
+    "LongerName(a, b) == a + b",
+    "",
+    "Pick             == /\\ x' = 1",
+    "                    /\\ y' = 2",
+    "",
+    "LOCAL Helper     == 42",
+    "M                == INSTANCE Integers",
+    "THEOREM T        == x = x",
+    '\\* comment == not a def',
+    'Str              == "a == b"',
+    "====",
+  }
+  local once = tlaplus.align_definitions(input)
+  assert_eq(table.concat(once, "\n"), table.concat(expected, "\n"), "first pass mismatch")
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"), "must be idempotent")
+end)
+
+test("align_definitions collapses excess spaces before ==", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local input = {
+    "---- MODULE Shrink ----",
+    "Init        == 1",
+    "Next        == 2",
+    "====",
+  }
+  local expected = {
+    "---- MODULE Shrink ----",
+    "Init == 1",
+    "Next == 2",
+    "====",
+  }
+  assert_eq(table.concat(tlaplus.align_definitions(input), "\n"), table.concat(expected, "\n"))
+end)
+
+test("align_definitions shifts same-line conj_list/disj_list continuations (multiline & nested)", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local input = {
+    "---- MODULE Lists ----",
+    "Init == /\\ x = 0",
+    "        /\\ IF y = 0",
+    "           THEN z = 1",
+    "           ELSE z = 2",
+    "",
+    "Foo == \\/ /\\ a = 1",
+    "          /\\ b = 2",
+    "       \\/ c = 3",
+    "",
+    "LongerAction == x = 1",
+    "====",
+  }
+  local expected = {
+    "---- MODULE Lists ----",
+    "Init         == /\\ x = 0",
+    "                /\\ IF y = 0",
+    "                   THEN z = 1",
+    "                   ELSE z = 2",
+    "",
+    "Foo          == \\/ /\\ a = 1",
+    "                   /\\ b = 2",
+    "                \\/ c = 3",
+    "",
+    "LongerAction == x = 1",
+    "====",
+  }
+  local once = tlaplus.align_definitions(input)
+  assert_eq(table.concat(once, "\n"), table.concat(expected, "\n"), "list continuation alignment mismatch")
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"), "list continuation must be idempotent")
+end)
+
+test("align_definitions preserves Unicode ≜ and aligns Unicode bullet lists by display width", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local input = {
+    "---- MODULE Uni ----",
+    "Init ≜ ∧ big = 0",
+    "       ∧ small = 0",
+    "",
+    "FillBig ≜ big' = 5",
+    "====",
+  }
+  local expected = {
+    "---- MODULE Uni ----",
+    "Init    ≜ ∧ big   = 0",
+    "          ∧ small = 0",
+    "",
+    "FillBig ≜ big' = 5",
+    "====",
+  }
+  local once = tlaplus.align_definitions(input)
+  assert_eq(table.concat(once, "\n"), table.concat(expected, "\n"))
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"))
+end)
+
+test("align_definitions aligns LET and submodule scopes independently and composes with outer shifts", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local input = {
+    "---- MODULE Outer ----",
+    "Init == /\\ x = 0",
+    "        /\\ LET",
+    "               k == 1",
+    "               longer_k == 2",
+    "           IN k + longer_k = 3",
+    "",
+    "VeryLongOperatorName == 1",
+    "",
+    "---- MODULE Inner ----",
+    "A == 1",
+    "BB == 2",
+    "====",
+    "====",
+  }
+  local expected = {
+    "---- MODULE Outer ----",
+    "Init                 == /\\ x = 0",
+    "                        /\\ LET",
+    "                               k        == 1",
+    "                               longer_k == 2",
+    "                           IN k + longer_k = 3",
+    "",
+    "VeryLongOperatorName == 1",
+    "",
+    "---- MODULE Inner ----",
+    "A  == 1",
+    "BB == 2",
+    "====",
+    "====",
+  }
+  local once = tlaplus.align_definitions(input)
+  assert_eq(table.concat(once, "\n"), table.concat(expected, "\n"))
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"))
+end)
+
+test("align_definitions aligns leftmost def_eq on inline LET lines and skips syntax errors", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local multi = {
+    "---- MODULE Multi ----",
+    "X == LET a == 1 b == 2 IN a + b",
+    "LongName == 3",
+    "====",
+  }
+  local expected_multi = {
+    "---- MODULE Multi ----",
+    "X        == LET a == 1 b == 2 IN a + b",
+    "LongName == 3",
+    "====",
+  }
+  local once = tlaplus.align_definitions(multi)
+  assert_eq(table.concat(once, "\n"), table.concat(expected_multi, "\n"))
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected_multi, "\n"))
+
+  local broken = {
+    "---- MODULE Broken ----",
+    "Init ==",
+    "LongName == 1",
+    "====",
+  }
+  assert_eq(table.concat(tlaplus.align_definitions(broken), "\n"), table.concat(broken, "\n"))
+end)
+
+test("align_definitions formats tlafmt DieHard-style IF/THEN/ELSE, bullet lists, and =/\\in", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local input = {
+    "---- MODULE DieHard ----",
+    "EXTENDS Integers",
+    "VARIABLES small, big",
+    "",
+    "TypeOK ==",
+    "    /\\ small \\in 0..3",
+    "    /\\ big \\in 0..5",
+    "",
+    "Init ==",
+    "    /\\ big = 0",
+    "    /\\ small = 0",
+    "",
+    "(* block comment *)",
+    "SmallToBig == IF big + small <= 5",
+    "THEN",
+    "    /\\ big' = big + small",
+    "    /\\ small' = 0",
+    "ELSE",
+    "    /\\ big' = 5",
+    "    /\\ small' = small - (5 - big)",
+    "",
+    "\\* Possible actions",
+    "Next ==",
+    "    \\/ TypeOK",
+    "    \\/ SmallToBig",
+    "====",
+  }
+  local expected = {
+    "---- MODULE DieHard ----",
+    "EXTENDS Integers",
+    "VARIABLES small, big",
+    "",
+    "TypeOK     == /\\ small \\in 0..3",
+    "              /\\ big   \\in 0..5",
+    "",
+    "Init       == /\\ big   = 0",
+    "              /\\ small = 0",
+    "",
+    "(* block comment *)",
+    "SmallToBig == IF big + small <= 5",
+    "              THEN /\\ big'   = big + small",
+    "                   /\\ small' = 0",
+    "              ELSE /\\ big'   = 5",
+    "                   /\\ small' = small - (5 - big)",
+    "",
+    "\\* Possible actions",
+    "Next       == \\/ TypeOK",
+    "              \\/ SmallToBig",
+    "====",
+  }
+  local once = tlaplus.align_definitions(input)
+  assert_eq(table.concat(once, "\n"), table.concat(expected, "\n"), "DieHard layout mismatch")
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"), "DieHard layout must be idempotent")
+end)
+
+test("align_definitions handles nested lists, nested IFs, comments, and multiline RHS", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local input = {
+    "---- MODULE Nested ----",
+    "EXTENDS Integers",
+    "VARIABLES a, b, x, y, z, longVar",
+    "",
+    "Bar ==",
+    "    \\/",
+    "        /\\ x = 1",
+    "        /\\ longVar = 2",
+    "    \\/",
+    "        /\\ a = 3",
+    "        /\\ b = 4",
+    "",
+    "NestedIf == IF x = 0",
+    "THEN IF y = 0",
+    "    THEN z = 1",
+    "    ELSE z = 2",
+    "ELSE z = 3",
+    "",
+    "MultiRhs == /\\ x' = IF a = 0",
+    "                    THEN 1",
+    "                    ELSE 2",
+    "            /\\ longVar' = 3",
+    "",
+    "Guard == /\\ a + b <= 5",
+    "         /\\ x' = 1",
+    "         /\\ longVar' = 2",
+    "",
+    "KeepComment == \\* trailing comment",
+    "    /\\ x = 0",
+    "    /\\ longVar = 1",
+    "",
+    "PlainBody ==",
+    "    x + y",
+    "====",
+  }
+  local expected = {
+    "---- MODULE Nested ----",
+    "EXTENDS Integers",
+    "VARIABLES a, b, x, y, z, longVar",
+    "",
+    "Bar         == \\/ /\\ x       = 1",
+    "                  /\\ longVar = 2",
+    "               \\/ /\\ a = 3",
+    "                  /\\ b = 4",
+    "",
+    "NestedIf    == IF x = 0",
+    "               THEN IF y = 0",
+    "                    THEN z = 1",
+    "                    ELSE z = 2",
+    "               ELSE z = 3",
+    "",
+    "MultiRhs    == /\\ x'       = IF a = 0",
+    "                             THEN 1",
+    "                             ELSE 2",
+    "               /\\ longVar' = 3",
+    "",
+    "Guard       == /\\ a + b <= 5",
+    "               /\\ x'       = 1",
+    "               /\\ longVar' = 2",
+    "",
+    "KeepComment == \\* trailing comment",
+    "    /\\ x       = 0",
+    "    /\\ longVar = 1",
+    "",
+    "PlainBody   ==",
+    "    x + y",
+    "====",
+  }
+  local once = tlaplus.align_definitions(input)
+  assert_eq(table.concat(once, "\n"), table.concat(expected, "\n"), "nested layout mismatch")
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"), "nested layout must be idempotent")
 end)
 
 print(string.format("tlaplus_check_spec: %d passed, %d failed | contract: %s", passed, failed, contract_status))

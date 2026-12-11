@@ -1,7 +1,7 @@
 -- Helpers and commands for TLA+ model checking and tla.nvim integration.
 -- Pure functions (is_nonempty, has_check_cmd, build_tla_opts, resolve_jar,
--- resolve_java, spec_paths, build_check_cmd, generate_cfg) have no Neovim UI
--- side effects so headless unit tests can exercise them directly.
+-- resolve_java, spec_paths, build_check_cmd, generate_cfg, align_definitions)
+-- have no Neovim UI side effects so headless unit tests can exercise them directly.
 
 local M = {}
 
@@ -654,6 +654,655 @@ function M.check_model(bufnr, opts)
     end
     return res ~= false
   end, opts)
+end
+
+local ALIGN_SCOPE_TYPES = {
+  module = true,
+  let_in = true,
+  define = true,
+  source_file = true,
+}
+
+local ALIGN_LIST_OP_TYPES = {
+  eq = true,
+  neq = true,
+  ["in"] = true,
+  notin = true,
+  subseteq = true,
+}
+
+local COMMENT_CONTAINER_TYPES = {
+  conj_list = true,
+  disj_list = true,
+  conj_item = true,
+  disj_item = true,
+  if_then_else = true,
+  let_in = true,
+  operator_definition = true,
+  function_definition = true,
+  case = true,
+  case_arm = true,
+  other_arm = true,
+}
+
+---@param lines string[]
+---@return TSNode|nil
+local function parse_tla_root(lines)
+  local text = table.concat(lines, "\n")
+  local ok_parser, parser = pcall(vim.treesitter.get_string_parser, text, "tlaplus")
+  if not ok_parser or not parser then
+    return nil
+  end
+  local trees = parser:parse()
+  if not trees or not trees[1] then
+    return nil
+  end
+  local root = trees[1]:root()
+  if not root or root:has_error() then
+    return nil
+  end
+  return root
+end
+
+---@param node TSNode
+---@return integer
+local function node_depth(node)
+  local depth = 0
+  local anc = node:parent()
+  while anc do
+    depth = depth + 1
+    anc = anc:parent()
+  end
+  return depth
+end
+
+---@param node TSNode
+---@return integer
+local function node_last_code_row(node)
+  local cur = node
+  while cur do
+    local last_child = nil
+    for child in cur:iter_children() do
+      local t = child:type()
+      if t ~= "comment" and t ~= "block_comment" then
+        last_child = child
+      end
+    end
+    if not last_child then
+      local _, _, er, ec = cur:range()
+      return ec == 0 and (er - 1) or er
+    end
+    if COMMENT_CONTAINER_TYPES[last_child:type()] then
+      cur = last_child
+    else
+      local _, _, er, ec = last_child:range()
+      return ec == 0 and (er - 1) or er
+    end
+  end
+  local _, _, er, ec = node:range()
+  return ec == 0 and (er - 1) or er
+end
+
+---@param node TSNode
+---@return TSNode|nil, integer
+local function find_align_scope(node)
+  local cur = node:parent()
+  while cur do
+    if ALIGN_SCOPE_TYPES[cur:type()] then
+      return cur, node_depth(cur)
+    end
+    cur = cur:parent()
+  end
+  return nil, 0
+end
+
+---@param def_node TSNode
+---@param def_row integer
+---@param def_end_col integer
+---@param rows table<integer, integer>
+local function collect_same_line_list_rows(def_node, def_row, def_end_col, rows)
+  local function walk(node)
+    local sr, sc, er = node:range()
+    if sr > def_row or er < def_row then
+      return
+    end
+    local ntype = node:type()
+    if (ntype == "conj_list" or ntype == "disj_list") and sr == def_row and sc >= def_end_col then
+      local last_row = node_last_code_row(node)
+      for r = def_row + 1, last_row do
+        if not rows[r] or sc < rows[r] then
+          rows[r] = sc
+        end
+      end
+    end
+    for child in node:iter_children() do
+      walk(child)
+    end
+  end
+  walk(def_node)
+end
+
+---@param line string
+---@param delta integer
+---@return string
+local function shift_leading_spaces(line, delta)
+  if delta == 0 or line:match("^%s*$") then
+    return line
+  end
+  if delta > 0 then
+    return string.rep(" ", delta) .. line
+  end
+  local leading_spaces = #(line:match("^( +)") or "")
+  local actual_remove = math.min(-delta, leading_spaces)
+  return line:sub(actual_remove + 1)
+end
+
+---@param lines string[]
+---@param root TSNode
+---@return string[]
+local function pass_align_def_eq(lines, root)
+  local out = vim.list_extend({}, lines)
+  local row_first_sc = {}
+  local raw_entries = {}
+
+  local function walk(node)
+    if node:type() == "def_eq" then
+      local sr, sc, er, ec = node:range()
+      if sr == er then
+        if not row_first_sc[sr] or sc < row_first_sc[sr] then
+          row_first_sc[sr] = sc
+        end
+        local def_node = node:parent()
+        if def_node then
+          local scope_node, depth = find_align_scope(def_node)
+          if scope_node then
+            table.insert(raw_entries, {
+              sr = sr,
+              sc = sc,
+              ec = ec,
+              def_node = def_node,
+              scope_id = scope_node:id(),
+              scope_depth = depth,
+            })
+          end
+        end
+      end
+      return
+    end
+    for child in node:iter_children() do
+      walk(child)
+    end
+  end
+  walk(root)
+
+  local scopes = {}
+  local scope_order = {}
+  for _, entry in ipairs(raw_entries) do
+    if entry.sc == row_first_sc[entry.sr] then
+      local scope = scopes[entry.scope_id]
+      if not scope then
+        scope = { depth = entry.scope_depth, entries = {} }
+        scopes[entry.scope_id] = scope
+        table.insert(scope_order, scope)
+      end
+      table.insert(scope.entries, entry)
+    end
+  end
+
+  table.sort(scope_order, function(a, b)
+    return a.depth < b.depth
+  end)
+
+  local row_shift = {}
+
+  for _, scope in ipairs(scope_order) do
+    local eligible = {}
+    local max_prefix_width = 0
+
+    for _, entry in ipairs(scope.entries) do
+      local shift = row_shift[entry.sr] or 0
+      local sc = entry.sc + shift
+      local ec = entry.ec + shift
+      local line = out[entry.sr + 1]
+      local raw_prefix = line:sub(1, sc)
+      local prefix = raw_prefix:gsub("[ \t]+$", "")
+      if #prefix > 0 then
+        local prefix_width = vim.fn.strdisplaywidth(prefix)
+        local old_op_col = vim.fn.strdisplaywidth(raw_prefix)
+        if prefix_width > max_prefix_width then
+          max_prefix_width = prefix_width
+        end
+        table.insert(eligible, {
+          sr = entry.sr,
+          sc = sc,
+          ec = ec,
+          orig_ec = entry.ec,
+          outer_shift = shift,
+          def_node = entry.def_node,
+          prefix = prefix,
+          prefix_width = prefix_width,
+          old_op_col = old_op_col,
+          line = line,
+        })
+      end
+    end
+
+    if #eligible > 0 then
+      local target_col = max_prefix_width + 1
+      local cont_shifts = {}
+
+      for _, item in ipairs(eligible) do
+        local pad = target_col - item.prefix_width
+        local op = item.line:sub(item.sc + 1, item.ec)
+        local suffix = item.line:sub(item.ec + 1)
+        out[item.sr + 1] = item.prefix .. string.rep(" ", pad) .. op .. suffix
+
+        local delta = target_col - item.old_op_col
+        if delta ~= 0 then
+          local list_rows = {}
+          collect_same_line_list_rows(item.def_node, item.sr, item.orig_ec, list_rows)
+          for r, min_sc in pairs(list_rows) do
+            local list_col = vim.fn.strdisplaywidth(item.line:sub(1, min_sc + item.outer_shift))
+            local existing = cont_shifts[r]
+            if not existing then
+              cont_shifts[r] = { delta = delta, min_col = list_col }
+            elseif list_col < existing.min_col then
+              existing.min_col = list_col
+            end
+          end
+        end
+      end
+
+      for r, info in pairs(cont_shifts) do
+        local cur_line = out[r + 1]
+        if cur_line and not cur_line:match("^%s*$") then
+          local indent_width = vim.fn.strdisplaywidth(cur_line:match("^[ \t]*") or "")
+          if indent_width >= info.min_col then
+            local shifted = shift_leading_spaces(cur_line, info.delta)
+            out[r + 1] = shifted
+            row_shift[r] = (row_shift[r] or 0) + (#shifted - #cur_line)
+          end
+        end
+      end
+    end
+  end
+
+  return out
+end
+
+---@param lines string[]
+---@param root TSNode
+---@return string[]
+local function pass_align_if_then_else(lines, root)
+  local out = vim.list_extend({}, lines)
+  local if_nodes = {}
+
+  local function walk(node)
+    if node:type() == "if_then_else" then
+      local sr = node:range()
+      table.insert(if_nodes, { node = node, depth = node_depth(node), sr = sr })
+    end
+    for child in node:iter_children() do
+      walk(child)
+    end
+  end
+  walk(root)
+
+  table.sort(if_nodes, function(a, b)
+    if a.depth ~= b.depth then
+      return a.depth < b.depth
+    end
+    return a.sr < b.sr
+  end)
+
+  local row_shift = {}
+
+  for _, item in ipairs(if_nodes) do
+    local node = item.node
+    local if_kw, then_kw, else_kw
+    for child in node:iter_children() do
+      local t = child:type()
+      if t == "IF" then
+        if_kw = child
+      elseif t == "THEN" then
+        then_kw = child
+      elseif t == "ELSE" then
+        else_kw = child
+      end
+    end
+
+    if if_kw then
+      local if_sr, if_sc = if_kw:range()
+      local if_line = out[if_sr + 1]
+      local cur_if_sc = if_sc + (row_shift[if_sr] or 0)
+      local if_col = vim.fn.strdisplaywidth(if_line:sub(1, cur_if_sc))
+
+      local branches = {
+        { kw = then_kw, expr = (node:field("then") or {})[1] },
+        { kw = else_kw, expr = (node:field("else") or {})[1] },
+      }
+
+      for _, branch in ipairs(branches) do
+        if branch.kw then
+          local kw_sr, kw_sc = branch.kw:range()
+          local kw_line = out[kw_sr + 1]
+          local cur_kw_sc = kw_sc + (row_shift[kw_sr] or 0)
+          if kw_sr > if_sr and kw_line and kw_line:sub(1, cur_kw_sc):match("^[ \t]*$") then
+            local kw_col = vim.fn.strdisplaywidth(kw_line:sub(1, cur_kw_sc))
+            local delta = if_col - kw_col
+            if delta ~= 0 then
+              local shifted_kw = shift_leading_spaces(kw_line, delta)
+              out[kw_sr + 1] = shifted_kw
+              row_shift[kw_sr] = (row_shift[kw_sr] or 0) + (#shifted_kw - #kw_line)
+
+              if branch.expr then
+                local branch_last_row = node_last_code_row(branch.expr)
+                for r = kw_sr + 1, branch_last_row do
+                  local cur_line = out[r + 1]
+                  if cur_line and not cur_line:match("^%s*$") then
+                    local indent_width = vim.fn.strdisplaywidth(cur_line:match("^[ \t]*") or "")
+                    if indent_width >= kw_col then
+                      local shifted = shift_leading_spaces(cur_line, delta)
+                      out[r + 1] = shifted
+                      row_shift[r] = (row_shift[r] or 0) + (#shifted - #cur_line)
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return out
+end
+
+---@param node TSNode
+---@return boolean
+local function is_bullet_list(node)
+  if not node then
+    return false
+  end
+  local t = node:type()
+  return t == "conj_list" or t == "disj_list"
+end
+
+---@param lines string[]
+---@return string[]
+local function pass_inline_bullet_lists(lines)
+  local out = vim.list_extend({}, lines)
+
+  for _ = 1, 10 do
+    local root = parse_tla_root(out)
+    if not root then
+      break
+    end
+
+    local candidates = {}
+    local seen_header = {}
+
+    local function consider(header_node, list_node)
+      if not header_node or not is_bullet_list(list_node) then
+        return
+      end
+      local hsr, _, her, hec = header_node:range()
+      if hsr ~= her or seen_header[hsr] then
+        return
+      end
+      local lsr, lsc = list_node:range()
+      if lsr ~= hsr + 1 then
+        return
+      end
+      local header_line = out[hsr + 1]
+      local first_line = out[lsr + 1]
+      if not header_line or not first_line then
+        return
+      end
+      if not header_line:sub(hec + 1):match("^[ \t]*$") then
+        return
+      end
+      if not first_line:sub(1, lsc):match("^[ \t]*$") then
+        return
+      end
+      seen_header[hsr] = true
+      table.insert(candidates, {
+        header_sr = hsr,
+        header_ec = hec,
+        list_sr = lsr,
+        list_sc = lsc,
+        last_row = node_last_code_row(list_node),
+      })
+    end
+
+    local function walk(node)
+      local t = node:type()
+      if t == "def_eq" or t == "bullet_conj" or t == "bullet_disj" then
+        consider(node, node:next_named_sibling())
+      elseif t == "if_then_else" then
+        local then_expr = (node:field("then") or {})[1]
+        local else_expr = (node:field("else") or {})[1]
+        for child in node:iter_children() do
+          local ct = child:type()
+          if ct == "THEN" then
+            consider(child, then_expr)
+          elseif ct == "ELSE" then
+            consider(child, else_expr)
+          end
+        end
+      elseif t == "let_in" then
+        local body_expr = (node:field("expression") or {})[1]
+        for child in node:iter_children() do
+          if child:type() == "IN" then
+            consider(child, body_expr)
+            break
+          end
+        end
+      end
+      for child in node:iter_children() do
+        walk(child)
+      end
+    end
+    walk(root)
+
+    if #candidates == 0 then
+      break
+    end
+
+    -- Apply only outermost non-overlapping pull-ups in this iteration; nested
+    -- pull-ups are handled cleanly on the next re-parsed iteration.
+    local top_level = {}
+    for i, cand in ipairs(candidates) do
+      local nested = false
+      for j, other in ipairs(candidates) do
+        if i ~= j and cand.header_sr >= other.header_sr and cand.header_sr <= other.last_row then
+          nested = true
+          break
+        end
+      end
+      if not nested then
+        table.insert(top_level, cand)
+      end
+    end
+
+    table.sort(top_level, function(a, b)
+      return a.header_sr > b.header_sr
+    end)
+
+    for _, cand in ipairs(top_level) do
+      local header_line = out[cand.header_sr + 1]
+      local first_line = out[cand.list_sr + 1]
+      local header_prefix = header_line:sub(1, cand.header_ec):gsub("[ \t]+$", "")
+      local old_bullet_col = vim.fn.strdisplaywidth(first_line:sub(1, cand.list_sc))
+      local bullet_rest = first_line:sub(cand.list_sc + 1)
+      local new_bullet_col = vim.fn.strdisplaywidth(header_prefix) + 1
+      local delta = new_bullet_col - old_bullet_col
+
+      if delta ~= 0 then
+        for r = cand.list_sr + 1, cand.last_row do
+          local cur_line = out[r + 1]
+          if cur_line and not cur_line:match("^%s*$") then
+            local indent_width = vim.fn.strdisplaywidth(cur_line:match("^[ \t]*") or "")
+            if indent_width >= old_bullet_col then
+              out[r + 1] = shift_leading_spaces(cur_line, delta)
+            end
+          end
+        end
+      end
+
+      out[cand.header_sr + 1] = header_prefix .. " " .. bullet_rest
+      table.remove(out, cand.list_sr + 1)
+    end
+  end
+
+  return out
+end
+
+---@param lines string[]
+---@param root TSNode
+---@return string[]
+local function pass_align_list_ops(lines, root)
+  local out = vim.list_extend({}, lines)
+  local lists = {}
+
+  local function walk(node)
+    if is_bullet_list(node) then
+      local sr = node:range()
+      table.insert(lists, { node = node, depth = node_depth(node), sr = sr })
+    end
+    for child in node:iter_children() do
+      walk(child)
+    end
+  end
+  walk(root)
+
+  table.sort(lists, function(a, b)
+    if a.depth ~= b.depth then
+      return a.depth < b.depth
+    end
+    return a.sr < b.sr
+  end)
+
+  local row_shift = {}
+
+  for _, list_info in ipairs(lists) do
+    local eligible = {}
+    local max_prefix_width = 0
+    local seen_rows = {}
+
+    for item in list_info.node:iter_children() do
+      local itype = item:type()
+      if itype == "conj_item" or itype == "disj_item" then
+        local bullet = item:named_child(0)
+        local expr = bullet and bullet:next_named_sibling()
+        if expr and expr:type() == "bound_infix_op" then
+          local lhs = (expr:field("lhs") or {})[1]
+          local sym = (expr:field("symbol") or {})[1]
+          local rhs = (expr:field("rhs") or {})[1]
+          if lhs and sym and rhs and ALIGN_LIST_OP_TYPES[sym:type()] then
+            local bsr = bullet:range()
+            local lsr = lhs:range()
+            local ssr, ssc, ser, sec = sym:range()
+            local rsr, rsc = rhs:range()
+            if bsr == lsr and lsr == ssr and ssr == ser and not seen_rows[ssr] then
+              seen_rows[ssr] = true
+              local shift = row_shift[ssr] or 0
+              local sc = ssc + shift
+              local ec = sec + shift
+              local line = out[ssr + 1]
+              local raw_prefix = line:sub(1, sc)
+              local prefix = raw_prefix:gsub("[ \t]+$", "")
+              if #prefix > 0 then
+                local prefix_width = vim.fn.strdisplaywidth(prefix)
+                local old_op_col = vim.fn.strdisplaywidth(raw_prefix)
+                if prefix_width > max_prefix_width then
+                  max_prefix_width = prefix_width
+                end
+                table.insert(eligible, {
+                  sr = ssr,
+                  sc = sc,
+                  ec = ec,
+                  outer_shift = shift,
+                  rhs_sr = rsr,
+                  rhs_sc = rsc,
+                  last_row = node_last_code_row(item),
+                  prefix = prefix,
+                  prefix_width = prefix_width,
+                  old_op_col = old_op_col,
+                  line = line,
+                })
+              end
+            end
+          end
+        end
+      end
+    end
+
+    if #eligible > 0 then
+      local target_col = max_prefix_width + 1
+      for _, item in ipairs(eligible) do
+        local pad = target_col - item.prefix_width
+        local op = item.line:sub(item.sc + 1, item.ec)
+        local suffix = item.line:sub(item.ec + 1)
+        local new_line = item.prefix .. string.rep(" ", pad) .. op .. suffix
+        out[item.sr + 1] = new_line
+
+        local delta = target_col - item.old_op_col
+        if delta ~= 0 then
+          row_shift[item.sr] = (row_shift[item.sr] or 0) + (#new_line - #item.line)
+          if item.rhs_sr == item.sr and item.last_row > item.sr then
+            local rhs_col = vim.fn.strdisplaywidth(item.line:sub(1, item.rhs_sc + item.outer_shift))
+            for r = item.sr + 1, item.last_row do
+              local cur_line = out[r + 1]
+              if cur_line and not cur_line:match("^%s*$") then
+                local indent_width = vim.fn.strdisplaywidth(cur_line:match("^[ \t]*") or "")
+                if indent_width >= rhs_col then
+                  local shifted = shift_leading_spaces(cur_line, delta)
+                  out[r + 1] = shifted
+                  row_shift[r] = (row_shift[r] or 0) + (#shifted - #cur_line)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return out
+end
+
+---@param lines? string[]
+---@return string[]
+function M.align_definitions(lines)
+  if type(lines) ~= "table" or #lines == 0 then
+    return {}
+  end
+
+  local out = vim.list_extend({}, lines)
+  local root = parse_tla_root(out)
+  if not root then
+    return out
+  end
+
+  local function apply_pass(fn)
+    local next_lines = fn(out, root)
+    local next_root = parse_tla_root(next_lines)
+    if next_root then
+      out = next_lines
+      root = next_root
+    end
+  end
+
+  apply_pass(pass_align_def_eq)
+  apply_pass(pass_align_if_then_else)
+  apply_pass(function(cur_lines)
+    return pass_inline_bullet_lists(cur_lines)
+  end)
+  apply_pass(pass_align_list_ops)
+
+  return out
 end
 
 return M

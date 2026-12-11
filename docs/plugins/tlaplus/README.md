@@ -21,8 +21,13 @@ See also [`docs/env-vars.md`](../../env-vars.md) and [`.env.sample`](../../../.e
   `<=>` → `⇔`, `==` → `≜`).
   Defaults to Vim insert-mode abbreviations (`vim.g.tlaplus_mappings_use_abbrev = true`),
   so symbols expand on Space or Enter instead of racing against `timeoutlen`.
-- **`conform.nvim` + `tlafmt`** — formats `tla` buffers via `tlafmt --stdin`
-  whenever `tlafmt` is found on `PATH` (silently skipped when not installed).
+- **`conform.nvim` + `tlafmt` + `tla_align_def`** — formats `tla` buffers via
+  `tlafmt --stdin` whenever `tlafmt` is found on `PATH`, followed by an
+  in-process Lua post-pass (`tla_align_def`) using the `tlaplus` tree-sitter
+  parser: aligns `==` / `≜` across each module and `LET` scope, aligns
+  `THEN` / `ELSE` under `IF`, pulls next-line `/\` and `\/` bullet lists onto
+  `==` / `THEN` / `ELSE` / `IN` / nested bullets, and aligns `=` / `\in` /
+  `/=` / `\notin` / `\subseteq` within each bullet list.
 
 ## Prerequisites
 

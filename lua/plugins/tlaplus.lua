@@ -175,7 +175,10 @@ local specs = {
     opts = {
       formatters_by_ft = {
         tla = function()
-          return vim.fn.executable("tlafmt") == 1 and { "tlafmt" } or {}
+          if vim.fn.executable("tlafmt") == 1 then
+            return { "tlafmt", "tla_align_def" }
+          end
+          return { "tla_align_def" }
         end,
       },
       formatters = {
@@ -183,6 +186,14 @@ local specs = {
           command = "tlafmt",
           args = { "--stdin" },
           stdin = true,
+        },
+        tla_align_def = {
+          meta = {
+            description = "Align TLA+ definitions (== / ≜), IF/THEN/ELSE, bullet lists, and =/\\in.",
+          },
+          format = function(_, _, lines, callback)
+            callback(nil, require("config.tlaplus").align_definitions(lines))
+          end,
         },
       },
     },
