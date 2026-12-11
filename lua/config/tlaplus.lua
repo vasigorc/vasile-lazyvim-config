@@ -415,7 +415,7 @@ function M.generate_cfg(lines)
   if #invariants > 0 then
     table.insert(out, "")
     for _, inv in ipairs(invariants) do
-      table.insert(out, string.format("\\* INVARIANT %s", inv))
+      table.insert(out, string.format("INVARIANT %s", inv))
     end
   end
 

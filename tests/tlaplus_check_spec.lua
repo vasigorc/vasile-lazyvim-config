@@ -548,7 +548,7 @@ test("generate_cfg prefers Spec, supports Unicode defs, constants, invariants, a
       "\\*   Op = ...",
       "\\*   Extra = ...",
       "",
-      "\\* INVARIANT TypeOK",
+      "INVARIANT TypeOK",
     }, "\n")
   )
 end)
