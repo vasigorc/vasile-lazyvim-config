@@ -119,11 +119,12 @@ Notes:
      globally as lazy stubs (upstream behavior: running `:TlaMappingsAdd` in a
      non-`.tla` buffer loads the plugin and adds mappings to that buffer).
 
-## Commands and keymap
+## Commands and keymaps
 
 | Key / Command         | Scope         | Behavior                                                                                                                                                              |
 | --------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `<localleader>c`      | `tla` buffers | Saves the buffer if modified, ensures the sibling `.cfg` file exists (prompting to scaffold one if missing), then runs `NVIM_TLA_CHECK_CMD` when set or `:TlaCheck` otherwise (`<localleader>` is `\`). |
+| `<leader>ss`          | `tla` buffers | Opens `snacks.picker.treesitter()` to jump to TLA+ symbols (`operator_definition`, `function_definition`, module imports) without requiring an LSP server.            |
 | `:TlaCheckCmd`        | Global        | Saves the buffer if modified, ensures the sibling `.cfg` file exists (prompting to scaffold one if missing), and runs `NVIM_TLA_CHECK_CMD` in a bottom `Snacks.terminal` split (`cwd` = spec dir, replaces any previous check terminal, keeps focus in the spec buffer). Warns and exits early if `NVIM_TLA_CHECK_CMD` is unset. |
 | `:TlaInitCfg[!]`      | Global        | Generates a starter sibling `<Module>.cfg` from the current `.tla` buffer (`SPECIFICATION Spec` or `INIT Init` / `NEXT Next`, plus commented `CONSTANTS` and `INVARIANT` entries for `TypeOK`/`TypeInvariant`) and opens it in a split. If `.cfg` already exists, opens it without overwriting unless `!` is passed. |
 | `:TlaCheck`           | `tla.nvim`    | Runs TLC via `tla.nvim` directly (does not auto-save or pre-check `.cfg`). Reports a clear error if Java or `tla2tools.jar` is missing.                               |

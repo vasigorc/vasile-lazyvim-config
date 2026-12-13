@@ -1161,6 +1161,82 @@ test("align_definitions handles nested lists, nested IFs, comments, and multilin
   assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"), "nested layout must be idempotent")
 end)
 
+test("lua/plugins/tlaplus.lua binds buffer-local <leader>ss to snacks.picker.treesitter for tla only", function()
+  local plugin_spec_path = vim.fs.joinpath(repo_root, "lua", "plugins", "tlaplus.lua")
+  local specs = dofile(plugin_spec_path)
+  local tla_spec = nil
+  for _, s in ipairs(specs) do
+    if s[1] == "susliko/tla.nvim" then
+      tla_spec = s
+      break
+    end
+  end
+  assert(tla_spec ~= nil, "susliko/tla.nvim spec must be present")
+
+  local prev_snacks = package.loaded["snacks"]
+  local prev_preload = package.preload["snacks"]
+  local prev_notify = vim.notify
+  local notifs = {}
+  local ts_calls = 0
+  local tla_buf = vim.api.nvim_create_buf(false, true)
+  local lua_buf = vim.api.nvim_create_buf(false, true)
+
+  local ok, err = pcall(function()
+    vim.notify = function(msg, level, opts)
+      table.insert(notifs, { msg = msg, level = level, opts = opts })
+    end
+
+    tla_spec.init()
+
+    vim.bo[tla_buf].filetype = "tla"
+    vim.bo[lua_buf].filetype = "lua"
+
+    local tla_map = vim.api.nvim_buf_call(tla_buf, function()
+      return vim.fn.maparg("<leader>ss", "n", false, true)
+    end)
+    assert(type(tla_map) == "table" and tla_map.buffer == 1, "<leader>ss must be buffer-local on tla buffers")
+    assert_eq(tla_map.desc, "Goto Symbol (Treesitter)")
+    assert_eq(type(tla_map.callback), "function", "<leader>ss callback must be a function")
+
+    local lua_map = vim.api.nvim_buf_call(lua_buf, function()
+      return vim.fn.maparg("<leader>ss", "n", false, true)
+    end)
+    assert_eq(lua_map.buffer, nil, "<leader>ss must not be registered on non-tla buffers")
+
+    package.loaded["snacks"] = {
+      picker = {
+        treesitter = function()
+          ts_calls = ts_calls + 1
+        end,
+      },
+    }
+    tla_map.callback()
+    assert_eq(ts_calls, 1, "<leader>ss must call snacks.picker.treesitter()")
+
+    package.loaded["snacks"] = nil
+    package.preload["snacks"] = function()
+      error("snacks unavailable")
+    end
+    notifs = {}
+    tla_map.callback()
+    assert_eq(ts_calls, 1, "treesitter must not be called when snacks is unavailable")
+    assert(#notifs >= 1, "expected warning notification when snacks is unavailable")
+    assert(notifs[1].msg:find("snacks.picker.treesitter is not available", 1, true) ~= nil, "unexpected warning message")
+  end)
+
+  vim.notify = prev_notify
+  package.loaded["snacks"] = prev_snacks
+  package.preload["snacks"] = prev_preload
+  pcall(vim.api.nvim_buf_delete, tla_buf, { force = true })
+  pcall(vim.api.nvim_buf_delete, lua_buf, { force = true })
+  pcall(vim.api.nvim_del_augroup_by_name, "tlaplus_keymaps")
+  pcall(vim.api.nvim_del_augroup_by_name, "tlaplus_treesitter")
+
+  if not ok then
+    error(err, 0)
+  end
+end)
+
 print(string.format("tlaplus_check_spec: %d passed, %d failed | contract: %s", passed, failed, contract_status))
 if failed > 0 then
   vim.cmd("cq")

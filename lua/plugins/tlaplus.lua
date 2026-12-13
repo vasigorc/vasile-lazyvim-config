@@ -90,6 +90,15 @@ local specs = {
           vim.keymap.set("n", "<localleader>c", function()
             require("config.tlaplus").check_model(ev.buf)
           end, { buffer = ev.buf, desc = "Check TLA+ model" })
+
+          vim.keymap.set("n", "<leader>ss", function()
+            local ok_snacks, snacks = pcall(require, "snacks")
+            if not ok_snacks or not snacks.picker or type(snacks.picker.treesitter) ~= "function" then
+              vim.notify("snacks.picker.treesitter is not available.", vim.log.levels.WARN, { title = "TLA+" })
+              return
+            end
+            snacks.picker.treesitter()
+          end, { buffer = ev.buf, desc = "Goto Symbol (Treesitter)" })
         end,
       })
     end,
