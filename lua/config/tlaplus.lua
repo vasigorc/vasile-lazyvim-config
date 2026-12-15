@@ -1273,6 +1273,99 @@ local function pass_align_list_ops(lines, root)
   return out
 end
 
+---@param lines string[]
+---@param root TSNode
+---@return string[]
+local function pass_align_block_comments(lines, root)
+  local out = vim.list_extend({}, lines)
+
+  local function align_comment(node)
+    local sr, sc, er, ec = node:range()
+    local last_row = ec == 0 and (er - 1) or er
+    if last_row <= sr then
+      return
+    end
+
+    local first_line = out[sr + 1]
+    if not first_line then
+      return
+    end
+    local open_prefix = first_line:sub(1, sc)
+    if not open_prefix:match("^ *$") then
+      return
+    end
+    local open_col = #open_prefix
+
+    local cont_rows = {}
+    local min_indent = math.huge
+    local all_boxed = true
+    local all_starred = true
+    local has_star_body = false
+    local last_indent = 0
+    local last_trimmed = ""
+
+    for r = sr + 1, last_row do
+      local line = out[r + 1]
+      if line and not line:match("^%s*$") then
+        local leading = line:match("^([ \t]*)") or ""
+        if leading:find("\t", 1, true) then
+          return
+        end
+        local indent = #leading
+        local trimmed = line:sub(indent + 1)
+        if indent < min_indent then
+          min_indent = indent
+        end
+        if trimmed:sub(1, 2) ~= "(*" then
+          all_boxed = false
+        end
+        if trimmed:sub(1, 1) ~= "*" then
+          all_starred = false
+        elseif trimmed:sub(1, 2) ~= "*)" then
+          has_star_body = true
+        end
+        last_indent = indent
+        last_trimmed = trimmed
+        table.insert(cont_rows, r)
+      end
+    end
+
+    if #cont_rows == 0 then
+      return
+    end
+
+    local delta = 0
+    if all_boxed then
+      delta = open_col - min_indent
+    elseif all_starred and has_star_body then
+      delta = (open_col + 1) - min_indent
+    elseif last_trimmed:match("^%*%)%s*$") then
+      delta = open_col - last_indent
+    end
+
+    if delta == 0 then
+      return
+    end
+
+    for _, r in ipairs(cont_rows) do
+      out[r + 1] = shift_leading_spaces(out[r + 1], delta)
+    end
+  end
+
+  local function walk(node)
+    if node:type() == "block_comment" then
+      align_comment(node)
+      return
+    end
+    for child in node:iter_children() do
+      walk(child)
+    end
+  end
+  walk(root)
+
+  return out
+end
+
 ---@param lines? string[]
 ---@return string[]
 function M.align_definitions(lines)
@@ -1295,6 +1388,7 @@ function M.align_definitions(lines)
     end
   end
 
+  apply_pass(pass_align_block_comments)
   apply_pass(pass_align_def_eq)
   apply_pass(pass_align_if_then_else)
   apply_pass(function(cur_lines)
