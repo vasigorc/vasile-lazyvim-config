@@ -325,19 +325,742 @@ local function is_zero_arg_def(line, name)
     or line:match("^%s*" .. name .. "%s*≜") ~= nil
 end
 
+---@param text string
+---@return TSNode|nil
+local function parse_tla_text(text)
+  local ok_parser, parser = pcall(vim.treesitter.get_string_parser, text, "tlaplus")
+  if not ok_parser or not parser then
+    return nil
+  end
+  local trees = parser:parse()
+  if not trees or not trees[1] then
+    return nil
+  end
+  local root = trees[1]:root()
+  if not root or root:has_error() then
+    return nil
+  end
+  return root
+end
+
+---@param lines string[]
+---@return TSNode|nil
+local function parse_tla_root(lines)
+  return parse_tla_text(table.concat(lines, "\n"))
+end
+
+---@param node TSNode
+---@return TSNode[]
+local function children_of(node)
+  local out = {}
+  for child in node:iter_children() do
+    table.insert(out, child)
+  end
+  return out
+end
+
+local COMMENT_NODE_TYPES = { comment = true, block_comment = true }
+
+-- Node types that only occur in temporal (not state or action) formulas.
+local TEMPORAL_NODE_TYPES = {
+  always = true,
+  eventually = true,
+  leads_to = true,
+  plus_arrow = true,
+  fairness = true,
+  step_expr_or_stutter = true,
+  step_expr_no_stutter = true,
+  temporal_forall = true,
+  temporal_exists = true,
+}
+
+---Named children that are not comments.
+---@param node TSNode
+---@return TSNode[]
+local function code_children(node)
+  return vim.tbl_filter(function(kid)
+    return kid:named() and not COMMENT_NODE_TYPES[kid:type()]
+  end, children_of(node))
+end
+
+---@param node TSNode
+---@param name string
+---@return TSNode|nil
+local function field_node(node, name)
+  return node:field(name)[1]
+end
+
+---The operator node type and the two operands of an infix formula, or nil
+---for any other node.
+---@param node TSNode
+---@return { op: string, lhs: TSNode, rhs: TSNode }|nil
+local function infix_parts(node)
+  if node:type() ~= "bound_infix_op" then
+    return nil
+  end
+  local symbol, lhs, rhs = field_node(node, "symbol"), field_node(node, "lhs"), field_node(node, "rhs")
+  return (symbol and lhs and rhs) and { op = symbol:type(), lhs = lhs, rhs = rhs } or nil
+end
+
+---The formula of a `conj_item`, without its bullet and comments.
+---@param item TSNode
+---@return TSNode|nil
+local function conj_item_formula(item)
+  local parts = vim.tbl_filter(function(kid)
+    return kid:type() ~= "bullet_conj"
+  end, code_children(item))
+  return parts[#parts]
+end
+
+---The operands of a conjunction (or the inner formula of parentheses), or
+---nil when `node` is neither.
+---@param node TSNode
+---@return TSNode[]|nil
+local function conjunction_operands(node)
+  local kind = node:type()
+  local infix = infix_parts(node)
+  if infix then
+    return infix.op == "land" and { infix.lhs, infix.rhs } or nil
+  elseif kind == "conj_list" then
+    local items = vim.tbl_filter(function(kid)
+      return kid:type() == "conj_item"
+    end, children_of(node))
+    return vim.iter(items):map(conj_item_formula):totable()
+  elseif kind == "parentheses" then
+    local inner = code_children(node)[1]
+    return inner and { inner } or nil
+  end
+  return nil
+end
+
+---Flatten nested conjunctions and parentheses into leaf formulas, in source order.
+---@param node TSNode
+---@return TSNode[]
+local function conjuncts_of(node)
+  local out = {}
+  local stack = { node }
+  while #stack > 0 do
+    local current = table.remove(stack)
+    local operands = conjunction_operands(current)
+    if operands then
+      for i = #operands, 1, -1 do
+        table.insert(stack, operands[i])
+      end
+    else
+      table.insert(out, current)
+    end
+  end
+  return out
+end
+
+---The operand of a `[]` formula, or nil for any other node.
+---@param node TSNode
+---@return TSNode|nil
+local function always_rhs(node)
+  if node:type() ~= "bound_prefix_op" then
+    return nil
+  end
+  local symbol, rhs = field_node(node, "symbol"), field_node(node, "rhs")
+  return (symbol and rhs and symbol:type() == "always") and rhs or nil
+end
+
+---The `step_expr_or_stutter` node of a `[][N]_v` formula, or nil for any other node.
+---@param node TSNode
+---@return TSNode|nil
+local function always_step_of(node)
+  local rhs = always_rhs(node)
+  return (rhs and rhs:type() == "step_expr_or_stutter") and rhs or nil
+end
+
+---@param node TSNode|nil
+---@param text string
+---@return string|nil
+local function identifier_ref_name(node, text)
+  if node and node:type() == "identifier_ref" then
+    return vim.treesitter.get_node_text(node, text)
+  end
+  return nil
+end
+
+---@class TlaDef
+---@field name string
+---@field body TSNode
+---@field zero_arg boolean
+---@field is_local boolean
+
+---Top-level nodes of every module in the tree, in file order.
+---@param root TSNode
+---@return TSNode[]
+local function module_items(root)
+  local out = {}
+  for _, module in ipairs(vim.tbl_filter(function(node)
+    return node:type() == "module"
+  end, children_of(root))) do
+    vim.list_extend(out, children_of(module))
+  end
+  return out
+end
+
+---Top-level operator definitions (LOCAL ones included) in file order.
+---@param items TSNode[]
+---@param text string
+---@return TlaDef[]
+local function module_definitions(items, text)
+  local out = {}
+  for _, item in ipairs(items) do
+    local is_local = item:type() == "local_definition"
+    local def = is_local
+        and vim.iter(children_of(item)):find(function(kid)
+          return kid:type() == "operator_definition"
+        end)
+      or item
+    local name, body = field_node(def, "name"), field_node(def, "definition")
+    if def:type() == "operator_definition" and name and body then
+      table.insert(out, {
+        name = vim.treesitter.get_node_text(name, text),
+        body = body,
+        zero_arg = #def:field("parameter") == 0,
+        is_local = is_local,
+      })
+    end
+  end
+  return out
+end
+
+---@class TlaModuleModel
+---@field text string
+---@field items TSNode[] top-level nodes
+---@field by_name table<string, TlaDef> every top-level operator definition by name
+---@field defs TlaDef[] zero-arg, non-LOCAL definitions
+---@field zero_arg_defs TlaDef[] zero-arg definitions, LOCAL ones included
+
+---@param root TSNode
+---@param text string
+---@return TlaModuleModel
+local function module_model(root, text)
+  local items = module_items(root)
+  local all_defs = module_definitions(items, text)
+  local by_name = {}
+  for _, def in ipairs(all_defs) do
+    by_name[def.name] = def
+  end
+  return {
+    text = text,
+    items = items,
+    by_name = by_name,
+    defs = vim.tbl_filter(function(def)
+      return def.zero_arg and not def.is_local
+    end, all_defs),
+    zero_arg_defs = vim.tbl_filter(function(def)
+      return def.zero_arg
+    end, all_defs),
+  }
+end
+
+local FAIRNESS_NODE_TYPES = { fairness = true }
+
+-- Node types that make a formula an action (a relation on primed variables).
+local ACTION_NODE_TYPES = { prime = true, unchanged = true, cdot = true }
+
+---@param node TSNode
+---@return boolean
+local function is_enabled_expr(node)
+  local symbol = node:type() == "bound_prefix_op" and field_node(node, "symbol") or nil
+  return symbol ~= nil and symbol:type() == "enabled"
+end
+
+---True when `node`, or a definition it refers to (transitively), contains a
+---node whose type is in `node_types`. Names without a definition here (for
+---example from EXTENDS) do not match. With `skip_enabled`, the operand of
+---ENABLED is not searched, because `ENABLED A` is a state predicate.
+---@param node TSNode
+---@param model TlaModuleModel
+---@param node_types table<string, boolean>
+---@param skip_enabled boolean
+---@return boolean
+local function reaches_node_type(node, model, node_types, skip_enabled)
+  local seen = {}
+  local pending = { node }
+  while #pending > 0 do
+    local stack = { table.remove(pending) }
+    while #stack > 0 do
+      local sub = table.remove(stack)
+      local name = identifier_ref_name(sub, model.text)
+      local def = name and model.by_name[name] or nil
+      if node_types[sub:type()] then
+        return true
+      elseif def and not seen[name] then
+        seen[name] = true
+        table.insert(pending, def.body)
+      elseif not (skip_enabled and is_enabled_expr(sub)) then
+        vim.list_extend(stack, children_of(sub))
+      end
+    end
+  end
+  return false
+end
+
+---True when the formula (following names transitively) uses a temporal operator.
+---@param node TSNode
+---@param model TlaModuleModel
+---@return boolean
+local function is_temporal(node, model)
+  return reaches_node_type(node, model, TEMPORAL_NODE_TYPES, false)
+end
+
+---True when the formula (following names transitively) uses primes, UNCHANGED
+---or `\cdot`, outside any ENABLED.
+---@param node TSNode
+---@param model TlaModuleModel
+---@return boolean
+local function is_action_level(node, model)
+  return reaches_node_type(node, model, ACTION_NODE_TYPES, true)
+end
+
+---True for a state predicate: neither temporal nor an action.
+---@param node TSNode
+---@param model TlaModuleModel
+---@return boolean
+local function is_state_level(node, model)
+  return not is_temporal(node, model) and not is_action_level(node, model)
+end
+
+---@class TlaSpecCandidate
+---@field conjuncts TSNode[]
+---@field step TSNode
+
+---A spec formula: a candidate itself, or a composed spec that adds temporal
+---conjuncts (fairness and the like) to other specs.
+---@class TlaSpec
+---@field name string
+---@field base TlaSpecCandidate the candidate that supplies Init and Next
+---@field builds_on string[] names of the specs this one is composed from
+---@field is_local boolean LOCAL specs can be built on but are never written
+
+---The operand P of a `[]P` formula, or nil. `[][A]_v` is a property, not an invariant claim.
+---@param node TSNode
+---@return TSNode|nil
+local function always_operand_of(node)
+  local rhs = always_rhs(node)
+  local is_step = rhs and (rhs:type() == "step_expr_or_stutter" or rhs:type() == "step_expr_no_stutter")
+  return (rhs and not is_step) and rhs or nil
+end
+
+---The `P` of a claim `[]P`, directly or through a zero-arg operator whose
+---body is `[]P` with a state-level P.
+---@param node TSNode
+---@param model TlaModuleModel
+---@return TSNode|nil
+local function boxed_operand(node, model)
+  local direct = always_operand_of(node)
+  if direct then
+    return direct
+  end
+  local name = identifier_ref_name(node, model.text)
+  local def = name and model.by_name[name] or nil
+  local body_parts = (def and def.zero_arg) and conjuncts_of(def.body) or {}
+  local named = #body_parts == 1 and always_operand_of(body_parts[1]) or nil
+  return (named and is_state_level(named, model)) and named or nil
+end
+
+---True for a safety box `[]P` with a state-level P, written inline or
+---through a name, also when a named definition is a conjunction that holds
+---one. TLC cannot handle a spec that has one as an extra conjunct (the
+---spec would need to be in the form Init /\ [][Next]_v /\ L).
+---@param node TSNode
+---@param model TlaModuleModel
+---@return boolean
+local function is_safety_box(node, model)
+  local seen, pending = {}, { node }
+  while #pending > 0 do
+    local current = table.remove(pending)
+    local operand = always_operand_of(current)
+    if operand and is_state_level(operand, model) then
+      return true
+    end
+    local name = identifier_ref_name(current, model.text)
+    local def = name and model.by_name[name] or nil
+    if def and def.zero_arg and not seen[name] then
+      seen[name] = true
+      vim.list_extend(pending, conjuncts_of(def.body))
+    end
+  end
+  return false
+end
+
+---A definition is a spec when one top-level conjunct is `[][N]_v`, another
+---conjunct is not temporal (the initial-state part), and no conjunct is a
+---safety box.
+---@param def TlaDef
+---@param model TlaModuleModel
+---@return TlaSpecCandidate|nil
+local function spec_candidate(def, model)
+  local conjuncts = conjuncts_of(def.body)
+  for _, conjunct in ipairs(conjuncts) do
+    local step = always_step_of(conjunct)
+    if step then
+      local has_state_part = vim.iter(conjuncts):any(function(other)
+        return is_state_level(other, model)
+      end)
+      local has_safety_box = vim.iter(conjuncts):any(function(other)
+        return is_safety_box(other, model)
+      end)
+      return (has_state_part and not has_safety_box) and { conjuncts = conjuncts, step = step } or nil
+    end
+  end
+  return nil
+end
+
+---The spec names that a definition is composed of, or nil when it is not
+---a composed spec: its conjuncts must be spec names or temporal formulas
+---that are not safety boxes, with at least one spec name.
+---@param def TlaDef
+---@param model TlaModuleModel
+---@param known table<string, TlaSpec>
+---@return string[]|nil
+local function composed_from(def, model, known)
+  local names = {}
+  for _, conjunct in ipairs(conjuncts_of(def.body)) do
+    local name = identifier_ref_name(conjunct, model.text)
+    if name and known[name] then
+      table.insert(names, name)
+    elseif is_safety_box(conjunct, model) or not is_temporal(conjunct, model) then
+      return nil
+    end
+  end
+  return #names > 0 and names or nil
+end
+
+---All spec formulas of the module in file order (LOCAL definitions
+---included): candidates, then specs composed from them (also through other
+---composed specs), and the same specs by name.
+---@param model TlaModuleModel
+---@return TlaSpec[], table<string, TlaSpec>
+local function find_specs(model)
+  local defs, known = model.zero_arg_defs, {}
+  for _, def in ipairs(defs) do
+    local candidate = spec_candidate(def, model)
+    if candidate then
+      known[def.name] = { name = def.name, base = candidate, builds_on = {}, is_local = def.is_local }
+    end
+  end
+  local changed = true
+  while changed do
+    changed = false
+    for _, def in ipairs(defs) do
+      local builds_on = not known[def.name] and composed_from(def, model, known) or nil
+      if builds_on then
+        known[def.name] =
+          { name = def.name, base = known[builds_on[1]].base, builds_on = builds_on, is_local = def.is_local }
+        changed = true
+      end
+    end
+  end
+  local in_order = vim.iter(defs):map(function(def)
+    return known[def.name]
+  end):totable()
+  return in_order, known
+end
+
+---Prefer a spec that no other public spec builds on (directly or through
+---LOCAL specs), then the one named `Spec`, then file order.
+---@param specs TlaSpec[]
+---@param by_name table<string, TlaSpec>
+---@return TlaSpec|nil
+local function pick_spec(specs, by_name)
+  local built_on = {}
+  local pending = vim.tbl_filter(function(spec)
+    return not spec.is_local
+  end, specs)
+  while #pending > 0 do
+    for _, name in ipairs(table.remove(pending).builds_on) do
+      if not built_on[name] then
+        built_on[name] = true
+        table.insert(pending, by_name[name])
+      end
+    end
+  end
+  local tops = vim.tbl_filter(function(spec)
+    return not built_on[spec.name] and not spec.is_local
+  end, specs)
+  return vim.iter(tops):find(function(spec)
+    return spec.name == "Spec"
+  end) or tops[1]
+end
+
+---@param defs TlaDef[]
+---@param suffix string
+---@return string|nil
+local function name_by_suffix(defs, suffix)
+  local names = vim.tbl_map(function(def)
+    return def.name
+  end, defs)
+  return vim.iter(names):find(function(name)
+    return name == suffix
+  end) or vim.iter(names):find(function(name)
+    return vim.endswith(name, suffix)
+  end)
+end
+
+---@class TlaEntryNames
+---@field spec string|nil
+---@field init string|nil
+---@field next string|nil
+---@field fairness_in string|nil first definition with WF/SF, only set when no spec was found
+
+---The given operator names plus every operator they refer to, transitively.
+---@param roots string[]
+---@param model TlaModuleModel
+---@return table<string, boolean>
+local function reachable_names(roots, model)
+  local seen, pending = {}, vim.list_extend({}, roots)
+  while #pending > 0 do
+    local name = table.remove(pending)
+    local def = model.by_name[name]
+    if def and not seen[name] then
+      seen[name] = true
+      local stack = { def.body }
+      while #stack > 0 do
+        local node = table.remove(stack)
+        local ref = identifier_ref_name(node, model.text)
+        if ref then
+          table.insert(pending, ref)
+        end
+        vim.list_extend(stack, children_of(node))
+      end
+    end
+  end
+  return seen
+end
+
+---Find the Spec/Init/Next operator names by formula shape, then by name.
+---`properties` are the operators already listed under PROPERTY: fairness
+---in them (or in what they use) is a claim, not an assumption of the spec.
+---@param model TlaModuleModel
+---@param properties string[]
+---@return TlaEntryNames
+local function entry_names_from_tree(model, properties)
+  local text = model.text
+  local spec = pick_spec(find_specs(model))
+  if not spec then
+    local claimed = reachable_names(properties, model)
+    local with_fairness = vim.iter(model.defs):find(function(def)
+      return not claimed[def.name] and reaches_node_type(def.body, model, FAIRNESS_NODE_TYPES, false)
+    end)
+    return {
+      init = name_by_suffix(model.defs, "Init"),
+      next = name_by_suffix(model.defs, "Next"),
+      fairness_in = with_fairness and with_fairness.name or nil,
+    }
+  end
+  local base = spec.base
+  local init_node = vim.iter(base.conjuncts):find(function(node)
+    return node:type() == "identifier_ref" and is_state_level(node, model)
+  end)
+  return {
+    spec = spec.name,
+    init = identifier_ref_name(init_node, text),
+    next = identifier_ref_name(code_children(base.step)[1], text),
+  }
+end
+
+local HINT_EXCERPT_MAX = 40
+
+---Single-line, shortened source text of a node, for a cfg comment.
+---@param node TSNode
+---@param text string
+---@return string
+local function excerpt_of(node, text)
+  local flat = vim.trim((vim.treesitter.get_node_text(node, text):gsub("%s+", " ")))
+  return vim.fn.strchars(flat) > HINT_EXCERPT_MAX and (vim.fn.strcharpart(flat, 0, HINT_EXCERPT_MAX - 3) .. "...")
+    or flat
+end
+
+---What one conjunct under a theorem's `[]` contributes to the cfg.
+---@alias TlaInvariantClaim { kind: "invariant", name: string }|{ kind: "hint", text: string }
+
+---@param node TSNode
+---@param model TlaModuleModel
+---@return TlaInvariantClaim
+local function classify_boxed_conjunct(node, model)
+  local name = identifier_ref_name(node, model.text)
+  local claim = string.format("THEOREM claims [](%s)", name or excerpt_of(node, model.text))
+  local def = name and model.by_name[name] or nil
+  local temporal = is_temporal(node, model)
+  local action = is_action_level(node, model)
+  if not name then
+    local advice = (temporal and ": define an operator and list it under PROPERTY")
+      or (action and ": it is an action formula, not an INVARIANT")
+      or ": define an operator to check it as INVARIANT"
+    return { kind = "hint", text = claim .. advice }
+  elseif not def then
+    return { kind = "hint", text = string.format("%s: %s is not defined here, check it by hand", claim, name) }
+  elseif not def.zero_arg then
+    return { kind = "hint", text = string.format("%s: %s takes arguments, so it is not an INVARIANT", claim, name) }
+  elseif temporal then
+    return { kind = "hint", text = string.format("%s: %s is temporal, so it is not an INVARIANT", claim, name) }
+  elseif action then
+    return { kind = "hint", text = string.format("%s: %s is an action formula, not an INVARIANT", claim, name) }
+  end
+  return { kind = "invariant", name = name }
+end
+
+---@class TlaInvariantClaims
+---@field names string[] live INVARIANT operator names
+---@field hints string[] comment lines (without the leading backslash-star)
+---@field properties string[] live PROPERTY operator names
+
+---What a theorem conjunct that is not a `[]P` claim contributes: a named
+---temporal definition becomes a PROPERTY, an inline temporal formula a
+---hint. State and action formulas contribute nothing.
+---@param node TSNode
+---@param model TlaModuleModel
+---@return { kind: "property", name: string }|{ kind: "hint", text: string }|{ kind: "none" }
+local function classify_property_conjunct(node, model)
+  local name = identifier_ref_name(node, model.text)
+  local def = name and model.by_name[name] or nil
+  if not is_temporal(node, model) then
+    return { kind = "none" }
+  elseif not name then
+    local text = string.format(
+      "THEOREM claims %s: define an operator and list it under PROPERTY",
+      excerpt_of(node, model.text)
+    )
+    return { kind = "hint", text = text }
+  end
+  return (def and def.zero_arg) and { kind = "property", name = name } or { kind = "none" }
+end
+
+---@param list string[]
+---@param value string
+local function push_unique(list, value)
+  if not vim.tbl_contains(list, value) then
+    table.insert(list, value)
+  end
+end
+
+---Invariants from `THEOREM Spec => []Inv` style claims (source order), then
+---non-temporal zero-arg definitions named `TypeOK`, `TypeInvariant` or `*TypeOK`.
+---@param model TlaModuleModel
+---@return TlaInvariantClaims
+local function invariants_from_tree(model)
+  local out = { names = {}, hints = {}, properties = {} }
+  for _, item in ipairs(model.items) do
+    local statement = item:type() == "theorem" and field_node(item, "statement") or nil
+    local parts = statement and infix_parts(statement)
+    local is_claim = parts and parts.op == "implies" and parts.lhs:type() == "identifier_ref"
+    for _, claimed in ipairs(is_claim and conjuncts_of(parts.rhs) or {}) do
+      local operand = boxed_operand(claimed, model)
+      for _, conjunct in ipairs(operand and conjuncts_of(operand) or {}) do
+        local claim = classify_boxed_conjunct(conjunct, model)
+        if claim.kind == "invariant" then
+          push_unique(out.names, claim.name)
+        elseif claim.kind == "hint" then
+          push_unique(out.hints, claim.text)
+        end
+      end
+      local property = operand and { kind = "none" } or classify_property_conjunct(claimed, model)
+      if property.kind == "property" then
+        push_unique(out.properties, property.name)
+      elseif property.kind == "hint" then
+        push_unique(out.hints, property.text)
+      end
+    end
+  end
+  for _, def in ipairs(model.defs) do
+    local is_type_invariant = def.name == "TypeInvariant" or vim.endswith(def.name, "TypeOK")
+    if is_type_invariant and is_state_level(def.body, model) then
+      push_unique(out.names, def.name)
+    end
+  end
+  return out
+end
+
+---A declared constant. `unclassified` is what the regex scan finds: it
+---cannot tell a plain constant from an operator constant.
+---@class TlaConstant
+---@field name string
+---@field kind "plain"|"operator"|"unclassified"
+
+---Constants declared at the top level of the module, in source order.
+---@param model TlaModuleModel
+---@return TlaConstant[]
+local function constants_from_tree(model)
+  local out, seen = {}, {}
+  for _, item in ipairs(model.items) do
+    for _, decl in ipairs(item:type() == "constant_declaration" and code_children(item) or {}) do
+      local is_operator = decl:type() == "operator_declaration"
+      local name_node = is_operator and field_node(decl, "name") or decl
+      local name = name_node and vim.treesitter.get_node_text(name_node, model.text)
+      if name and not seen[name] then
+        seen[name] = true
+        table.insert(out, { name = name, kind = is_operator and "operator" or "plain" })
+      end
+    end
+  end
+  return out
+end
+
+local CONSTANT_LINE_FORMATS = {
+  plain = "\\*   %s = ...   \\* e.g. a small set of model values: {n1, n2, n3}",
+  operator = "\\*   %s <- ...   \\* operator constant: define an operator in the model and substitute it",
+  unclassified = "\\*   %s = ...",
+}
+
+---@param constant TlaConstant
+---@return string
+local function constant_line(constant)
+  return string.format(CONSTANT_LINE_FORMATS[constant.kind], constant.name)
+end
+
+local DEADLOCK_HINT = "\\* CHECK_DEADLOCK FALSE   \\* uncomment if the spec terminates on purpose"
+
+---The SPECIFICATION or INIT/NEXT lines. An operator that was not found is
+---never written as a live line, and INIT and NEXT are only live as a pair.
+---@param names TlaEntryNames
+---@return string[]
+local function entry_lines(names)
+  if names.spec then
+    return { "SPECIFICATION " .. names.spec }
+  elseif names.init and names.next then
+    local lines = { "INIT " .. names.init, "NEXT " .. names.next }
+    if names.fairness_in then
+      table.insert(lines, string.format("\\* fairness in %s: INIT/NEXT drops fairness; use SPECIFICATION", names.fairness_in))
+    end
+    return lines
+  elseif names.init then
+    return { "\\* INIT " .. names.init, "\\* NEXT Next   \\* not found: name your next-state operator" }
+  elseif names.next then
+    return { "\\* INIT Init   \\* not found: name your initial-state operator", "\\* NEXT " .. names.next }
+  end
+  return { "\\* SPECIFICATION Spec", "\\* INIT Init", "\\* NEXT Next" }
+end
+
 ---@class TlaCfgMeta
 ---@field has_spec boolean
 ---@field has_init boolean
 ---@field has_next boolean
----@field constants string[]
+---@field spec_name string|nil
+---@field init_name string|nil
+---@field next_name string|nil
+---@field constants string[] all declared constants, operator constants included
+---@field operator_constants string[] the subset declared like `F(_)` (empty on the regex fallback)
 ---@field invariants string[]
+---@field properties string[] live PROPERTY names (empty on the regex fallback)
 ---@field ready_to_check boolean
 
----Generate a starter TLC `.cfg` body from TLA+ module lines.
+---@class TlaCfgAnalysis
+---@field names TlaEntryNames
+---@field constants TlaConstant[]
+---@field claims TlaInvariantClaims
+
+---Line-by-line scan for the exact names Spec, Init, Next, TypeOK and
+---TypeInvariant and for CONSTANT declarations. This is the fallback when
+---the module has no usable parse tree.
 ---@param lines string[]
----@return string, TlaCfgMeta
-function M.generate_cfg(lines)
-  local cleaned = strip_tla_comments(lines or {})
+---@return TlaCfgAnalysis
+local function analyze_with_regex(lines)
+  local cleaned = strip_tla_comments(lines)
   local has_spec = false
   local has_init = false
   local has_next = false
@@ -388,46 +1111,100 @@ function M.generate_cfg(lines)
     end
   end
 
-  local out = {}
-  if has_spec then
-    table.insert(out, "SPECIFICATION Spec")
-  elseif has_init or has_next then
-    if has_init then
-      table.insert(out, "INIT Init")
-    end
-    if has_next then
-      table.insert(out, "NEXT Next")
-    end
-  else
-    table.insert(out, "\\* SPECIFICATION Spec")
-    table.insert(out, "INIT Init")
-    table.insert(out, "NEXT Next")
-  end
+  return {
+    names = {
+      spec = has_spec and "Spec" or nil,
+      init = has_init and "Init" or nil,
+      next = has_next and "Next" or nil,
+    },
+    constants = vim.tbl_map(function(name)
+      return { name = name, kind = "unclassified" }
+    end, constants),
+    claims = { names = invariants, hints = {}, properties = {} },
+  }
+end
 
-  if #constants > 0 then
+---@param model TlaModuleModel
+---@return TlaCfgAnalysis
+local function analyze_with_tree(model)
+  local claims = invariants_from_tree(model)
+  return {
+    names = entry_names_from_tree(model, claims.properties),
+    constants = constants_from_tree(model),
+    claims = claims,
+  }
+end
+
+---The cfg file lines: entry lines, constants, invariants with hints and
+---properties, then the deadlock hint.
+---@param analysis TlaCfgAnalysis
+---@return string[]
+local function cfg_lines(analysis)
+  local claims = analysis.claims
+  local out = entry_lines(analysis.names)
+
+  if #analysis.constants > 0 then
     table.insert(out, "")
     table.insert(out, "\\* CONSTANTS")
-    for _, name in ipairs(constants) do
-      table.insert(out, string.format("\\*   %s = ...", name))
+    for _, constant in ipairs(analysis.constants) do
+      table.insert(out, constant_line(constant))
     end
   end
 
-  if #invariants > 0 then
+  if #claims.names > 0 or #claims.hints > 0 or #claims.properties > 0 then
     table.insert(out, "")
-    for _, inv in ipairs(invariants) do
+    for _, inv in ipairs(claims.names) do
       table.insert(out, string.format("INVARIANT %s", inv))
     end
+    for _, hint in ipairs(claims.hints) do
+      table.insert(out, "\\* " .. hint)
+    end
+    for _, property in ipairs(claims.properties) do
+      table.insert(out, string.format("PROPERTY %s", property))
+    end
   end
 
-  local meta = {
+  table.insert(out, "")
+  table.insert(out, DEADLOCK_HINT)
+  return out
+end
+
+---@param analysis TlaCfgAnalysis
+---@return TlaCfgMeta
+local function cfg_meta(analysis)
+  local names = analysis.names
+  local has_spec, has_init, has_next = names.spec ~= nil, names.init ~= nil, names.next ~= nil
+  local declared = vim.tbl_map(function(constant)
+    return constant.name
+  end, analysis.constants)
+  return {
     has_spec = has_spec,
     has_init = has_init,
     has_next = has_next,
-    constants = constants,
-    invariants = invariants,
-    ready_to_check = (#constants == 0) and (has_spec or (has_init and has_next)),
+    spec_name = names.spec,
+    init_name = names.init,
+    next_name = names.next,
+    constants = declared,
+    operator_constants = vim.tbl_map(function(constant)
+      return constant.name
+    end, vim.tbl_filter(function(constant)
+      return constant.kind == "operator"
+    end, analysis.constants)),
+    invariants = analysis.claims.names,
+    properties = analysis.claims.properties,
+    ready_to_check = (#declared == 0) and (has_spec or (has_init and has_next)),
   }
-  return table.concat(out, "\n"), meta
+end
+
+---Generate a starter TLC `.cfg` body from TLA+ module lines.
+---@param lines string[]
+---@return string, TlaCfgMeta
+function M.generate_cfg(lines)
+  lines = lines or {}
+  local text = table.concat(lines, "\n")
+  local root = parse_tla_text(text)
+  local analysis = root and analyze_with_tree(module_model(root, text)) or analyze_with_regex(lines)
+  return table.concat(cfg_lines(analysis), "\n"), cfg_meta(analysis)
 end
 
 ---Create (or open) the sibling `.cfg` file for a TLA+ buffer.
@@ -684,25 +1461,6 @@ local COMMENT_CONTAINER_TYPES = {
   case_arm = true,
   other_arm = true,
 }
-
----@param lines string[]
----@return TSNode|nil
-local function parse_tla_root(lines)
-  local text = table.concat(lines, "\n")
-  local ok_parser, parser = pcall(vim.treesitter.get_string_parser, text, "tlaplus")
-  if not ok_parser or not parser then
-    return nil
-  end
-  local trees = parser:parse()
-  if not trees or not trees[1] then
-    return nil
-  end
-  local root = trees[1]:root()
-  if not root or root:has_error() then
-    return nil
-  end
-  return root
-end
 
 ---@param node TSNode
 ---@return integer

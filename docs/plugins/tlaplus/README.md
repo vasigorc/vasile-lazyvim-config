@@ -127,7 +127,7 @@ Notes:
 | `<localleader>c`      | `tla` buffers | Saves the buffer if modified, ensures the sibling `.cfg` file exists (prompting to scaffold one if missing), then runs `NVIM_TLA_CHECK_CMD` when set or `:TlaCheck` otherwise (`<localleader>` is `\`). |
 | `<leader>ss`          | `tla` buffers | Opens `snacks.picker.treesitter()` to jump to TLA+ symbols (`operator_definition`, `function_definition`, module imports) without requiring an LSP server.            |
 | `:TlaCheckCmd`        | Global        | Saves the buffer if modified, ensures the sibling `.cfg` file exists (prompting to scaffold one if missing), and runs `NVIM_TLA_CHECK_CMD` in a bottom `Snacks.terminal` split (`cwd` = spec dir, replaces any previous check terminal, keeps focus in the spec buffer). Warns and exits early if `NVIM_TLA_CHECK_CMD` is unset. |
-| `:TlaInitCfg[!]`      | Global        | Generates a starter sibling `<Module>.cfg` from the current `.tla` buffer (`SPECIFICATION Spec` or `INIT Init` / `NEXT Next`, plus commented `CONSTANTS` and `INVARIANT` entries for `TypeOK`/`TypeInvariant`) and opens it in a split. If `.cfg` already exists, opens it without overwriting unless `!` is passed. |
+| `:TlaInitCfg[!]`      | Global        | Generates a starter sibling `<Module>.cfg` from the current `.tla` buffer (`SPECIFICATION <spec>` or `INIT` / `NEXT` found by formula shape or name, `INVARIANT` and `PROPERTY` lines from `THEOREM` claims and `TypeOK` names, commented `CONSTANTS` and hints, and a commented `CHECK_DEADLOCK FALSE`) and opens it in a split. If `.cfg` already exists, opens it without overwriting unless `!` is passed. |
 | `:TlaCheck`           | `tla.nvim`    | Runs TLC via `tla.nvim` directly (does not auto-save or pre-check `.cfg`). Reports a clear error if Java or `tla2tools.jar` is missing.                               |
 | `:TlaTranslate`       | `tla.nvim`    | Translates PlusCal in the current `.tla` file. Reports a clear error if Java or `tla2tools.jar` is missing.                                                           |
 | `:TlaInstall`         | `tla.nvim`    | Downloads `tla2tools.jar` into `~/.cache/nvim/tla.nvim/tla2tools.jar`.                                                                                                |
@@ -153,6 +153,47 @@ Unicode globals (when `NVIM_TLA_UNICODE=1`):
 Run `:TlaInitCfg` (or press `<localleader>c` and accept the missing-`.cfg`
 prompt) to scaffold a sibling `.cfg` file next to your `.tla` module, or create
 one manually with `INIT`, `NEXT`, and optional `INVARIANT` lines.
+
+What the scaffold detects:
+
+- With the `tlaplus` tree-sitter parser (and a module that parses without
+  errors), the spec is the zero-argument operator whose body has a state part
+  and a `[][N]_v` step (`Spec` wins if there are several, otherwise the first).
+  Its initial-state and next-state operators are read from that formula, so
+  names like `TCSpec`, `TCInit` and `TCNext` work. Without a spec formula, it
+  looks for `Init` / `Next`, then for names ending in `Init` / `Next`.
+- A definition that only adds temporal conjuncts (fairness and the like) to
+  another spec, such as `FairSpec == Safety /\ WF_vars(Next)`, is a composed
+  spec. When there are several specs, the one that no other spec builds on
+  wins, then the one named `Spec`, then the first in file order. So
+  `SPECIFICATION FairSpec` keeps fairness that `INIT` / `NEXT` would drop.
+  If a module has `WF_` / `SF_` but the output is `INIT` / `NEXT`, a comment
+  line says so.
+- Without the parser, or when the module has a syntax error, it falls back to
+  looking for the exact names `Spec`, `Init`, `Next`, `TypeOK` and
+  `TypeInvariant` line by line.
+- `SPECIFICATION` is written when a spec is found, otherwise `INIT` and `NEXT`
+  together. Nothing is written live for an operator that is not defined: when
+  nothing (or only one of `INIT` / `NEXT`) is found, the entry lines are
+  commented placeholders and the file is not treated as ready to run.
+- `INVARIANT` lines come from `THEOREM Spec => []Inv` claims (also `LEMMA`,
+  `COROLLARY`, `PROPOSITION`; `[](A /\ B)` gives one line per conjunct) and from
+  state predicates named `TypeOK`, `TypeInvariant` or `*TypeOK`. A claim that
+  cannot be an invariant (inline formula, action formula, temporal or unknown
+  name) becomes a one-line comment hint instead.
+- `PROPERTY` lines come from theorem claims that name a temporal operator
+  (`THEOREM Spec => Reaches` with `Reaches == <>(x = 2)`, `P ~> Q`, `WF_`/`SF_`,
+  `[][A]_v`). They follow the `INVARIANT` lines and hints. An inline temporal
+  formula gets a hint to define an operator first. Properties that need
+  fairness only hold under `SPECIFICATION`, which is why a composed spec is
+  preferred.
+- `CONSTANT` names are listed as comments to fill in (`N = ...`). An operator
+  constant such as `F(_)` is listed as `F <- ...`, because TLC needs an
+  operator substituted for it, not a value. The regex fallback lists every
+  constant as `= ...` and cannot tell the two apart.
+- A commented `CHECK_DEADLOCK FALSE` line ends the file; uncomment it if the
+  spec terminates on purpose.
+
 `Counter.tla`:
 
 ```tla
@@ -171,7 +212,10 @@ TypeOK == count \in 0..2
 ```text
 INIT Init
 NEXT Next
+
 INVARIANT TypeOK
+
+\* CHECK_DEADLOCK FALSE   \* uncomment if the spec terminates on purpose
 ```
 
 Open `Counter.tla` in Neovim and press `<localleader>c` (`\c`).

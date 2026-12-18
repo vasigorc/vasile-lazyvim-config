@@ -487,6 +487,49 @@ test("run_external_check aborts when silent update leaves buffer modified", func
   end
 end)
 
+local function has_tlaplus_parser()
+  return pcall(vim.treesitter.get_string_parser, "---- MODULE P ----\n====", "tlaplus")
+end
+
+-- Every generated cfg ends with this commented hint, after a blank line.
+local DEADLOCK_HINT = "\\* CHECK_DEADLOCK FALSE   \\* uncomment if the spec terminates on purpose"
+
+local PLAIN_CONSTANT_HINT = "   \\* e.g. a small set of model values: {n1, n2, n3}"
+local OPERATOR_CONSTANT_HINT = "   \\* operator constant: define an operator in the model and substitute it"
+
+local function with_hint(body)
+  return body .. "\n\n" .. DEADLOCK_HINT
+end
+
+-- Run `fn` under a VM instruction budget, so that a runaway loop (for example
+-- a missing cycle guard on cyclic definitions) fails an assertion instead of
+-- hanging the suite. JIT is off during the call because LuaJIT does not call
+-- count hooks from compiled loops. A normal generate_cfg call on these small
+-- modules needs about 15 thousand instructions.
+local STEP_LIMIT = 5000000
+
+local function bounded(fn, ...)
+  local jit_was_on = jit.status()
+  local function finish(ok, ...)
+    debug.sethook()
+    if jit_was_on then
+      jit.on()
+    end
+    assert_eq(ok, true, "call must finish within " .. STEP_LIMIT .. " VM instructions: " .. tostring((...)))
+    return ...
+  end
+  jit.off()
+  jit.flush()
+  debug.sethook(function()
+    error("step limit exceeded", 0)
+  end, "", STEP_LIMIT)
+  return finish(pcall(fn, ...))
+end
+
+local function count_plain(body, needle)
+  return select(2, body:gsub(vim.pesc(needle), ""))
+end
+
 -- 6b. Model config scaffolding tests (generate_cfg, init_cfg, missing .cfg prompt)
 test("generate_cfg detects Init/Next without Spec", function()
   local body, meta = tlaplus.generate_cfg({
@@ -497,7 +540,7 @@ test("generate_cfg detects Init/Next without Spec", function()
     "Next == i' = i + 1",
     "====",
   })
-  assert_eq(body, "INIT Init\nNEXT Next")
+  assert_eq(body, with_hint("INIT Init\nNEXT Next"))
   assert_eq(meta.has_spec, false)
   assert_eq(meta.has_init, true)
   assert_eq(meta.has_next, true)
@@ -549,6 +592,8 @@ test("generate_cfg prefers Spec, supports Unicode defs, constants, invariants, a
       "\\*   Extra = ...",
       "",
       "INVARIANT TypeOK",
+      "",
+      DEADLOCK_HINT,
     }, "\n")
   )
 end)
@@ -562,7 +607,1320 @@ test("generate_cfg marks empty or custom-named specs as not ready_to_check", fun
   assert_eq(meta.has_init, false)
   assert_eq(meta.has_next, false)
   assert_eq(meta.ready_to_check, false)
-  assert_eq(body, "\\* SPECIFICATION Spec\nINIT Init\nNEXT Next")
+  assert_eq(body, with_hint("\\* SPECIFICATION Spec\n\\* INIT Init\n\\* NEXT Next"))
+end)
+
+local tcommit_lines = {
+  "---- MODULE TCommit ----",
+  "CONSTANT RM",
+  "VARIABLE rmState",
+  'TCTypeOK == rmState \\in [RM -> {"working", "prepared"}]',
+  'TCInit == rmState = [r \\in RM |-> "working"]',
+  "TCNext == \\E r \\in RM : rmState' = [rmState EXCEPT ![r] = \"prepared\"]",
+  "TCSpec == TCInit /\\ [][TCNext]_rmState",
+  "====",
+}
+
+local function without_line(lines, prefix)
+  return vim.tbl_filter(function(line)
+    return line:sub(1, #prefix) ~= prefix
+  end, lines)
+end
+
+test("generate_cfg finds custom-named Spec, Init and Next by formula shape", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(tcommit_lines)
+  assert_eq(vim.split(body, "\n", { plain = true })[1], "SPECIFICATION TCSpec")
+  assert_eq(meta.spec_name, "TCSpec")
+  assert_eq(meta.init_name, "TCInit")
+  assert_eq(meta.next_name, "TCNext")
+  assert_eq(meta.has_spec, true)
+  assert_eq(meta.has_init, true)
+  assert_eq(meta.has_next, true)
+end)
+
+test("generate_cfg falls back to name suffix for INIT/NEXT when no spec formula exists", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(without_line(tcommit_lines, "TCSpec"))
+  assert_eq(vim.split(body, "\n", { plain = true })[1], "INIT TCInit")
+  assert_eq(vim.split(body, "\n", { plain = true })[2], "NEXT TCNext")
+  assert_eq(meta.has_spec, false)
+  assert_eq(meta.spec_name, nil)
+  assert_eq(meta.init_name, "TCInit")
+  assert_eq(meta.next_name, "TCNext")
+end)
+
+test("generate_cfg prefers exact Init/Next over suffix matches", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE M ----",
+    "VARIABLE x",
+    "AInit == x = 1",
+    "ANext == x' = x",
+    "Init == x = 0",
+    "Next == x' = x + 1",
+    "====",
+  })
+  assert_eq(body, with_hint("INIT Init\nNEXT Next"))
+  assert_eq(meta.init_name, "Init")
+  assert_eq(meta.next_name, "Next")
+end)
+
+test("generate_cfg finds a spec with a vars tuple and fairness", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Live ----",
+    "VARIABLES x, y",
+    "vars == <<x, y>>",
+    "Start == x = 0 /\\ y = 0",
+    "Step == x' = x + 1 /\\ y' = y",
+    "Behavior == Start /\\ [][Step]_vars /\\ WF_vars(Step)",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Behavior"))
+  assert_eq(meta.spec_name, "Behavior")
+  assert_eq(meta.init_name, "Start")
+  assert_eq(meta.next_name, "Step")
+  assert_eq(meta.ready_to_check, true)
+end)
+
+test("generate_cfg reads a bulleted spec formula", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE B ----",
+    "VARIABLE x",
+    "Begin == x = 0",
+    "Move == x' = x + 1",
+    "Beh ==",
+    "  /\\ Begin",
+    "  /\\ [][Move]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Beh"))
+  assert_eq(meta.init_name, "Begin")
+  assert_eq(meta.next_name, "Move")
+end)
+
+test("generate_cfg leaves Init unknown when the spec has an inline initial formula", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Inline ----",
+    "VARIABLE x",
+    "Step == x' = x + 1",
+    "Beh == (x = 0) /\\ [][Step]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Beh"))
+  assert_eq(meta.spec_name, "Beh")
+  assert_eq(meta.init_name, nil)
+  assert_eq(meta.has_init, false)
+  assert_eq(meta.next_name, "Step")
+end)
+
+test("generate_cfg leaves Next unknown when the step is an inline formula", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Inline2 ----",
+    "VARIABLE x",
+    "Start == x = 0",
+    "Beh == Start /\\ [][x' = x + 1]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Beh"))
+  assert_eq(meta.init_name, "Start")
+  assert_eq(meta.next_name, nil)
+  assert_eq(meta.has_next, false)
+end)
+
+test("generate_cfg prefers the spec named Spec over earlier spec-shaped definitions", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local lines = {
+    "---- MODULE Two ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x + 1",
+    "Alt == Init /\\ [][Next]_x",
+    "Spec == Init /\\ [][Next]_x",
+    "====",
+  }
+  local body, meta = tlaplus.generate_cfg(lines)
+  assert_eq(body, with_hint("SPECIFICATION Spec"))
+  assert_eq(meta.spec_name, "Spec")
+
+  local first_body, first_meta = tlaplus.generate_cfg(without_line(lines, "Spec"))
+  assert_eq(first_body, with_hint("SPECIFICATION Alt"))
+  assert_eq(first_meta.spec_name, "Alt")
+end)
+
+test("generate_cfg ignores temporal-looking definitions without a [][N]_v step and LOCAL definitions", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE NoSpec ----",
+    "VARIABLE x",
+    "MyInit == x = 0",
+    "MyNext == x' = x + 1",
+    "Safe == [](x >= 0)",
+    "Maybe == MyInit /\\ <>[MyNext]_x",
+    "LOCAL Hidden == MyInit /\\ [][MyNext]_x",
+    "Param(a) == MyInit /\\ [][MyNext]_a",
+    "====",
+  })
+  assert_eq(body, with_hint("INIT MyInit\nNEXT MyNext"))
+  assert_eq(meta.spec_name, nil)
+end)
+
+-- Properties and monotonicity claims contain [][N]_v but are not specs.
+local non_spec_definitions = {
+  "Monotonic == [][x' >= x]_x",
+  "TempProp == []Safe /\\ [][x' >= x]_x",
+  "SafetyProp == (MyInit /\\ [][MyNext]_x) => []Safe",
+  "NotStep == ~[][MyNext]_x",
+  "Either == (x = 0) \\/ [][MyNext]_x",
+  "OnlyTemporal == Safe /\\ [][MyNext]_x",
+}
+
+for _, def in ipairs(non_spec_definitions) do
+  test("generate_cfg does not treat '" .. def .. "' as a spec", function()
+    if not has_tlaplus_parser() then
+      return
+    end
+    local body, meta = tlaplus.generate_cfg({
+      "---- MODULE Props ----",
+      "VARIABLE x",
+      "MyInit == x = 0",
+      "MyNext == x' = x + 1",
+      "Safe == [](x >= 0)",
+      def,
+      "====",
+    })
+    assert_eq(body, with_hint("INIT MyInit\nNEXT MyNext"))
+    assert_eq(meta.spec_name, nil)
+  end)
+end
+
+test("generate_cfg picks the real spec over an earlier property with a [][N]_v step", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Props2 ----",
+    "VARIABLE x",
+    "MyInit == x = 0",
+    "MyNext == x' = x + 1",
+    "Monotonic == [][x' >= x]_x",
+    "MySpec == MyInit /\\ [][MyNext]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION MySpec"))
+  assert_eq(meta.init_name, "MyInit")
+  assert_eq(meta.next_name, "MyNext")
+end)
+
+test("generate_cfg reads specs that contain comments in every position", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Commented ----",
+    "VARIABLE x",
+    "Start == x = 0",
+    "Step == x' = x + 1",
+    "Beh == \\* after def_eq",
+    "  (* b1 *) (Start) (* b2 *) /\\ \\* c2",
+    "  [] (* b3 *) [ (* b4 *) Step (* b5 *) ]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Beh"))
+  assert_eq(meta.init_name, "Start")
+  assert_eq(meta.next_name, "Step")
+
+  local bul_body, bul_meta = tlaplus.generate_cfg({
+    "---- MODULE Commented2 ----",
+    "VARIABLE x",
+    "Start == x = 0",
+    "Step == x' = x + 1",
+    "Bul ==",
+    "  /\\ (* lead *) Start \\* trailing",
+    "  \\* between items",
+    "  /\\ [][ \\* inner",
+    "       Step]_x",
+    "====",
+  })
+  assert_eq(bul_body, with_hint("SPECIFICATION Bul"))
+  assert_eq(bul_meta.init_name, "Start")
+  assert_eq(bul_meta.next_name, "Step")
+end)
+
+test("generate_cfg skips named temporal and fairness conjuncts when looking for Init", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Named ----",
+    "VARIABLE x",
+    "Start == x = 0",
+    "Step == x' = x + 1",
+    "Liveness == WF_x(Step)",
+    "Fair == Liveness",
+    "Beh == Fair /\\ Start /\\ [][Step]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Beh"))
+  assert_eq(meta.init_name, "Start")
+  assert_eq(meta.next_name, "Step")
+end)
+
+test("generate_cfg needs a non-temporal conjunct, and a named temporal one does not count", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Named2 ----",
+    "VARIABLE x",
+    "MyInit == x = 0",
+    "MyNext == x' = x + 1",
+    "Liveness == WF_x(MyNext)",
+    "Beh == Liveness /\\ [][MyNext]_x",
+    "====",
+  })
+  assert_eq(
+    body,
+    with_hint(
+      "INIT MyInit\nNEXT MyNext\n\\* fairness in Liveness: INIT/NEXT drops fairness; use SPECIFICATION"
+    )
+  )
+  assert_eq(meta.spec_name, nil)
+end)
+
+test("generate_cfg treats unknown and cyclic names as non-temporal", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = bounded(tlaplus.generate_cfg, {
+    "---- MODULE Cyc ----",
+    "EXTENDS Naturals",
+    "VARIABLE x",
+    "Step == x' = x + 1",
+    "RECURSIVE A, B",
+    "A == B",
+    "B == A",
+    "Beh == A /\\ [][Step]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Beh"))
+  assert_eq(meta.init_name, "A")
+
+  local ext_body, ext_meta = tlaplus.generate_cfg({
+    "---- MODULE Ext ----",
+    "EXTENDS Naturals",
+    "VARIABLE x",
+    "Step == x' = x + 1",
+    "Ext == Zero /\\ [][Step]_x",
+    "====",
+  })
+  assert_eq(ext_body, with_hint("SPECIFICATION Ext"))
+  assert_eq(ext_meta.init_name, "Zero")
+end)
+
+test("generate_cfg unwraps parentheses around spec conjuncts", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Parens ----",
+    "VARIABLE x",
+    "Start == x = 0",
+    "Step == x' = x + 1",
+    "Grouped == (Start /\\ [][Step]_x) /\\ WF_x(Step)",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Grouped"))
+  assert_eq(meta.init_name, "Start")
+  assert_eq(meta.next_name, "Step")
+
+  local body2, meta2 = tlaplus.generate_cfg({
+    "---- MODULE Parens2 ----",
+    "VARIABLE x",
+    "Start == x = 0",
+    "Step == x' = x + 1",
+    "Wrapped == (Start) /\\ [][Step]_x",
+    "====",
+  })
+  assert_eq(body2, with_hint("SPECIFICATION Wrapped"))
+  assert_eq(meta2.init_name, "Start")
+end)
+
+test("generate_cfg uses the regex fallback when the module has a syntax error", function()
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Broken ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = /\\ +",
+    "Beh == Init /\\ [][Next]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("INIT Init\nNEXT Next"))
+  assert_eq(meta.has_spec, false)
+  assert_eq(meta.spec_name, nil)
+  assert_eq(meta.init_name, "Init")
+  assert_eq(meta.next_name, "Next")
+end)
+
+-- Module with a detectable Spec, plus `extra` definitions and theorems.
+local function spec_module(extra)
+  local lines = {
+    "---- MODULE M ----",
+    "EXTENDS Naturals",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x + 1",
+    "Spec == Init /\\ [][Next]_x",
+  }
+  vim.list_extend(lines, extra)
+  table.insert(lines, "====")
+  return lines
+end
+
+test("generate_cfg writes INVARIANT lines for THEOREM Spec => [](A /\\ B)", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE TCommit ----",
+    "CONSTANT RM",
+    "VARIABLE rmState",
+    'TCTypeOK == rmState \\in [RM -> {"working", "prepared"}]',
+    'TCConsistent == \\A r \\in RM : rmState[r] # "bad"',
+    'TCInit == rmState = [r \\in RM |-> "working"]',
+    "TCNext == \\E r \\in RM : rmState' = [rmState EXCEPT ![r] = \"prepared\"]",
+    "TCSpec == TCInit /\\ [][TCNext]_rmState",
+    "THEOREM TCSpec => [](TCTypeOK /\\ TCConsistent)",
+    "====",
+  })
+  assert_eq(
+    body,
+    table.concat({
+      "SPECIFICATION TCSpec",
+      "",
+      "\\* CONSTANTS",
+      "\\*   RM = ..." .. PLAIN_CONSTANT_HINT,
+      "",
+      "INVARIANT TCTypeOK",
+      "INVARIANT TCConsistent",
+      "",
+      DEADLOCK_HINT,
+    }, "\n")
+  )
+  assert_eq(table.concat(meta.invariants, ","), "TCTypeOK,TCConsistent")
+end)
+
+test("generate_cfg does not require the theorem's left side to be the detected spec", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local _, meta = tlaplus.generate_cfg(spec_module({
+    "Inv == x >= 0",
+    "Other == x < 100",
+    "Hidden == x < 50",
+    "THEOREM Foo => [](Inv)",
+    "THEOREM (x = 0) => [](Hidden)",
+    "THEOREM Foo => (* c1 *) [] (* c2 *) (Inv (* c3 *) /\\ (* c4 *) Other)",
+  }))
+  assert_eq(table.concat(meta.invariants, ","), "Inv,Other")
+end)
+
+for _, keyword in ipairs({ "LEMMA", "COROLLARY", "PROPOSITION" }) do
+  test("generate_cfg treats " .. keyword .. " like THEOREM", function()
+    if not has_tlaplus_parser() then
+      return
+    end
+    local _, meta = tlaplus.generate_cfg(spec_module({
+      "Inv == x >= 0",
+      keyword .. " Spec => []Inv",
+    }))
+    assert_eq(table.concat(meta.invariants, ","), "Inv")
+  end)
+end
+
+test("generate_cfg writes a hint, not a live line, for an inline [] formula", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({ "THEOREM Spec => [](x >= 0)" }))
+  assert_eq(
+    body,
+    table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "\\* THEOREM claims [](x >= 0): define an operator to check it as INVARIANT",
+      "",
+      DEADLOCK_HINT,
+    }, "\n")
+  )
+  assert_eq(#meta.invariants, 0)
+end)
+
+test("generate_cfg truncates and flattens long inline hints onto one line", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body = tlaplus.generate_cfg(spec_module({
+    "THEOREM Spec => [](\\A i \\in 1..10 :",
+    "                     /\\ x + i >= 0",
+    "                     /\\ x + i < 1000000)",
+  }))
+  local hints = vim.tbl_filter(function(line)
+    return vim.startswith(line, "\\* THEOREM")
+  end, vim.split(body, "\n", { plain = true }))
+  assert_eq(#hints, 1)
+  assert_eq(hints[1]:find("...", 1, true) ~= nil, true, "hint is truncated")
+  assert_eq(#hints[1] < 120, true, "hint is short")
+end)
+
+test("generate_cfg hints for a temporal or unknown name inside []", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "Inv == x >= 0",
+    "Live == <>(x = 3)",
+    "THEOREM Spec => [](Inv /\\ Live /\\ Missing)",
+  }))
+  assert_eq(
+    body,
+    table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "INVARIANT Inv",
+      "\\* THEOREM claims [](Live): Live is temporal, so it is not an INVARIANT",
+      "\\* THEOREM claims [](Missing): Missing is not defined here, check it by hand",
+      "",
+      DEADLOCK_HINT,
+    }, "\n")
+  )
+  assert_eq(table.concat(meta.invariants, ","), "Inv")
+end)
+
+test("generate_cfg looks through a named []P claim", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local _, meta = tlaplus.generate_cfg(spec_module({
+    "Inv == x >= 0",
+    "Bound == x < 100",
+    "Safe == [](Inv /\\ Bound)",
+    "THEOREM Spec => Safe",
+  }))
+  assert_eq(table.concat(meta.invariants, ","), "Inv,Bound")
+
+  local body, single = tlaplus.generate_cfg(spec_module({
+    "Inv == x >= 0",
+    "Safe == []Inv",
+    "THEOREM Spec => Safe",
+  }))
+  assert_eq(body, with_hint("SPECIFICATION Spec\n\nINVARIANT Inv"))
+  assert_eq(table.concat(single.invariants, ","), "Inv")
+end)
+
+test("generate_cfg lists named temporal claims as PROPERTY, never as INVARIANT", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "Done == x = 3",
+    "Live == <>Done",
+    "Stable == [](<>Done)",
+    "Step == [][x' >= x]_x",
+    "THEOREM Spec => Live",
+    "THEOREM Spec => Stable",
+    "THEOREM Spec => Step",
+    "THEOREM Spec => [][x' >= x]_x",
+    "THEOREM Spec => <>Done",
+  }))
+  assert_eq(
+    body,
+    with_hint(table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "\\* THEOREM claims [][x' >= x]_x: define an operator and list it under PROPERTY",
+      "\\* THEOREM claims <>Done: define an operator and list it under PROPERTY",
+      "PROPERTY Live",
+      "PROPERTY Stable",
+      "PROPERTY Step",
+    }, "\n"))
+  )
+  assert_eq(#meta.invariants, 0)
+  assert_eq(table.concat(meta.properties, ","), "Live,Stable,Step")
+end)
+
+test("generate_cfg adds INVARIANT for *TypeOK and TypeInvariant definitions without a theorem", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "PTypeOK == x \\in Nat",
+    "TypeInvariant == x >= 0",
+    "TypeOKish == x >= 0",
+    "BadTypeOK == <>(x = 1)",
+    "ParamTypeOK(a) == a \\in Nat",
+    "LOCAL HiddenTypeOK == x \\in Nat",
+  }))
+  assert_eq(body, with_hint("SPECIFICATION Spec\n\nINVARIANT PTypeOK\nINVARIANT TypeInvariant"))
+  assert_eq(table.concat(meta.invariants, ","), "PTypeOK,TypeInvariant")
+end)
+
+test("generate_cfg lists theorem invariants first, then heuristic ones, without duplicates", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "ATypeOK == x \\in Nat",
+    "BTypeOK == x >= 0",
+    "Consistent == x < 100",
+    "THEOREM Spec => [](Consistent /\\ BTypeOK)",
+    "THEOREM Spec => []Consistent",
+  }))
+  assert_eq(body, with_hint("SPECIFICATION Spec\n\nINVARIANT Consistent\nINVARIANT BTypeOK\nINVARIANT ATypeOK"))
+  assert_eq(table.concat(meta.invariants, ","), "Consistent,BTypeOK,ATypeOK")
+end)
+
+test("generate_cfg never writes an action-level definition as INVARIANT", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "PrimeTypeOK == x' >= 0",
+    "StutTypeOK == UNCHANGED x",
+    "ViaTypeOK == Next",
+    "CanStep == ENABLED Next",
+    "CanTypeOK == ENABLED Next",
+    "ViaCanTypeOK == CanTypeOK",
+    "Mono == x' >= x",
+    "Safe == [](x' >= x)",
+    "THEOREM Spec => [](x' >= x)",
+    "THEOREM Spec => [](Mono /\\ CanStep)",
+    "THEOREM Spec => Safe",
+  }))
+  assert_eq(
+    body,
+    table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "INVARIANT CanStep",
+      "INVARIANT CanTypeOK",
+      "INVARIANT ViaCanTypeOK",
+      "\\* THEOREM claims [](x' >= x): it is an action formula, not an INVARIANT",
+      "\\* THEOREM claims [](Mono): Mono is an action formula, not an INVARIANT",
+      "PROPERTY Safe",
+      "",
+      DEADLOCK_HINT,
+    }, "\n")
+  )
+  assert_eq(table.concat(meta.invariants, ","), "CanStep,CanTypeOK,ViaCanTypeOK")
+end)
+
+test("generate_cfg does not take an action-level conjunct as Init or as the state part of a spec", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local _, meta = tlaplus.generate_cfg({
+    "---- MODULE ActInit ----",
+    "VARIABLE x",
+    "Start == x = 0",
+    "Step == x' = x + 1",
+    "Same == UNCHANGED x",
+    "Beh == Same /\\ Start /\\ [][Step]_x",
+    "====",
+  })
+  assert_eq(meta.spec_name, "Beh")
+  assert_eq(meta.init_name, "Start")
+
+  local body, only_action = tlaplus.generate_cfg({
+    "---- MODULE ActOnly ----",
+    "VARIABLE x",
+    "MyInit == x = 0",
+    "MyNext == x' = x + 1",
+    "Same == UNCHANGED x",
+    "Beh == Same /\\ [][MyNext]_x",
+    "====",
+  })
+  assert_eq(body, with_hint("INIT MyInit\nNEXT MyNext"))
+  assert_eq(only_action.spec_name, nil)
+end)
+
+test("generate_cfg hints when a claimed operator takes arguments", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "Param(a) == a > 0",
+    "THEOREM Spec => [](Param)",
+  }))
+  assert_eq(
+    body,
+    with_hint("SPECIFICATION Spec\n\n\\* THEOREM claims [](Param): Param takes arguments, so it is not an INVARIANT")
+  )
+  assert_eq(#meta.invariants, 0)
+end)
+
+test("generate_cfg truncates hint excerpts by characters, keeping Unicode valid", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local formula = "∀ i ∈ 1..10 : ∀ j ∈ 1..10 : x + i + j ≥ 0 ∧ x ≤ 1000000"
+  local body = tlaplus.generate_cfg(spec_module({ "THEOREM Spec => [](" .. formula .. ")" }))
+  local hint = vim.split(body, "\n", { plain = true })[3]
+  local excerpt = hint:match("%[%]%((.*)%): define an operator")
+  assert_eq(excerpt, vim.fn.strcharpart(formula, 0, 37) .. "...")
+  assert_eq(vim.fn.strchars(excerpt), 40)
+end)
+
+local function constants_block(lines)
+  local out = { "", "\\* CONSTANTS" }
+  vim.list_extend(out, lines)
+  return table.concat(out, "\n")
+end
+
+test("generate_cfg lists constants from every declaration in source order without duplicates", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Consts ----",
+    "CONSTANTS A, B",
+    "CONSTANT C",
+    "CONSTANT",
+    "  D,",
+    "  A",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "====",
+  })
+  assert_eq(table.concat(meta.constants, ","), "A,B,C,D")
+  assert_eq(#meta.operator_constants, 0)
+  assert_eq(
+    body,
+    with_hint("INIT Init\nNEXT Next\n"
+      .. constants_block({
+        "\\*   A = ..." .. PLAIN_CONSTANT_HINT,
+        "\\*   B = ..." .. PLAIN_CONSTANT_HINT,
+        "\\*   C = ..." .. PLAIN_CONSTANT_HINT,
+        "\\*   D = ..." .. PLAIN_CONSTANT_HINT,
+      }))
+  )
+  assert_eq(meta.ready_to_check, false)
+end)
+
+test("generate_cfg reads constants across comments and ignores INSTANCE and commented declarations", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Consts2 ----",
+    "EXTENDS Naturals",
+    "\\* CONSTANT Hidden",
+    "(* CONSTANT AlsoHidden *)",
+    "CONSTANTS (* first *) A, \\* line comment",
+    "  (* second *) B \\* trailing",
+    "I == INSTANCE Naturals",
+    "VARIABLE x",
+    "====",
+  })
+  assert_eq(table.concat(meta.constants, ","), "A,B")
+  assert_eq(
+    body,
+    with_hint("\\* SPECIFICATION Spec\n\\* INIT Init\n\\* NEXT Next\n"
+      .. constants_block({
+        "\\*   A = ..." .. PLAIN_CONSTANT_HINT,
+        "\\*   B = ..." .. PLAIN_CONSTANT_HINT,
+      }))
+  )
+end)
+
+test("generate_cfg writes operator constants with <- and records them in meta", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE OpConsts ----",
+    "CONSTANTS N, F(_), (* c *) G(_, _)",
+    "CONSTANT H(_), M",
+    "VARIABLE x",
+    "====",
+  })
+  assert_eq(table.concat(meta.constants, ","), "N,F,G,H,M")
+  assert_eq(table.concat(meta.operator_constants, ","), "F,G,H")
+  assert_eq(
+    body,
+    with_hint("\\* SPECIFICATION Spec\n\\* INIT Init\n\\* NEXT Next\n"
+      .. constants_block({
+        "\\*   N = ..." .. PLAIN_CONSTANT_HINT,
+        "\\*   F <- ..." .. OPERATOR_CONSTANT_HINT,
+        "\\*   G <- ..." .. OPERATOR_CONSTANT_HINT,
+        "\\*   H <- ..." .. OPERATOR_CONSTANT_HINT,
+        "\\*   M = ..." .. PLAIN_CONSTANT_HINT,
+      }))
+  )
+  assert_eq(meta.ready_to_check, false)
+end)
+
+test("generate_cfg regex fallback keeps the plain constant lines", function()
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Broken ----",
+    "CONSTANTS N, F(_)",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = /\\ +",
+    "TypeInvariant == x = 0",
+    "====",
+  })
+  assert_eq(table.concat(meta.constants, ","), "N,F")
+  assert_eq(#meta.operator_constants, 0)
+  assert_eq(table.concat(meta.invariants, ","), "TypeInvariant")
+  assert_eq(
+    body,
+    with_hint(
+      "INIT Init\nNEXT Next\n"
+        .. constants_block({ "\\*   N = ...", "\\*   F = ..." })
+        .. "\n\nINVARIANT TypeInvariant"
+    )
+  )
+end)
+
+local function live_entry_lines(body)
+  return vim.tbl_filter(function(line)
+    return line:match("^SPECIFICATION ") or line:match("^INIT ") or line:match("^NEXT ")
+  end, vim.split(body, "\n", { plain = true }))
+end
+
+test("generate_cfg comments out every entry line when nothing is defined", function()
+  local body, meta = tlaplus.generate_cfg({ "---- MODULE Empty ----", "====" })
+  assert_eq(#live_entry_lines(body), 0, "no live SPECIFICATION/INIT/NEXT line")
+  assert_eq(body, with_hint("\\* SPECIFICATION Spec\n\\* INIT Init\n\\* NEXT Next"))
+  assert_eq(meta.ready_to_check, false)
+end)
+
+test("generate_cfg comments both lines and names Init when Next is missing", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE OnlyInit ----",
+    "VARIABLE x",
+    "MyInit == x = 0",
+    "====",
+  })
+  assert_eq(
+    body,
+    with_hint("\\* INIT MyInit\n\\* NEXT Next   \\* not found: name your next-state operator")
+  )
+  assert_eq(#live_entry_lines(body), 0)
+  assert_eq(meta.init_name, "MyInit")
+  assert_eq(meta.next_name, nil)
+  assert_eq(meta.ready_to_check, false)
+end)
+
+test("generate_cfg comments both lines and names Next when Init is missing", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE OnlyNext ----",
+    "VARIABLE x",
+    "MyNext == x' = x + 1",
+    "====",
+  })
+  assert_eq(
+    body,
+    with_hint("\\* INIT Init   \\* not found: name your initial-state operator\n\\* NEXT MyNext")
+  )
+  assert_eq(#live_entry_lines(body), 0)
+  assert_eq(meta.next_name, "MyNext")
+  assert_eq(meta.init_name, nil)
+  assert_eq(meta.ready_to_check, false)
+end)
+
+test("generate_cfg regex fallback also avoids a half pair and a live placeholder", function()
+  local broken_tail = { "Oops == x' = /\\ +", "====" }
+  local only_init = tlaplus.generate_cfg(vim.list_extend({ "---- MODULE B ----", "VARIABLE x", "Init == x = 0" }, broken_tail))
+  assert_eq(
+    only_init,
+    with_hint("\\* INIT Init\n\\* NEXT Next   \\* not found: name your next-state operator")
+  )
+  local only_next = tlaplus.generate_cfg(vim.list_extend({ "---- MODULE B ----", "VARIABLE x", "Next == x' = x" }, broken_tail))
+  assert_eq(
+    only_next,
+    with_hint("\\* INIT Init   \\* not found: name your initial-state operator\n\\* NEXT Next")
+  )
+  local nothing = tlaplus.generate_cfg(vim.list_extend({ "---- MODULE B ----", "VARIABLE x" }, broken_tail))
+  assert_eq(nothing, with_hint("\\* SPECIFICATION Spec\n\\* INIT Init\n\\* NEXT Next"))
+end)
+
+test("generate_cfg adds one deadlock hint at the end of every shape without changing ready_to_check", function()
+  local shapes = {
+    { name = "SPECIFICATION", lines = spec_module({}), ready = true, parser = true },
+    {
+      name = "INIT/NEXT",
+      lines = { "---- MODULE M ----", "VARIABLE x", "Init == x = 0", "Next == x' = x", "====" },
+      ready = true,
+      parser = false,
+    },
+    { name = "placeholder", lines = { "---- MODULE M ----", "====" }, ready = false, parser = false },
+    {
+      name = "regex fallback",
+      lines = { "---- MODULE M ----", "VARIABLE x", "Init == x = 0", "Next == x' = /\\ +", "====" },
+      ready = true,
+      parser = false,
+    },
+    {
+      name = "constants and invariants",
+      lines = { "---- MODULE M ----", "CONSTANT N", "VARIABLE x", "Init == x = 0", "Next == x' = x", "TypeOK == x = 0", "====" },
+      ready = false,
+      parser = false,
+    },
+  }
+  for _, shape in ipairs(shapes) do
+    if not shape.parser or has_tlaplus_parser() then
+      local body, meta = tlaplus.generate_cfg(shape.lines)
+      assert_eq(count_plain(body, "CHECK_DEADLOCK"), 1, shape.name .. ": hint count")
+      assert_eq(vim.endswith(body, "\n\n" .. DEADLOCK_HINT), true, shape.name .. ": hint is last")
+      assert_eq(meta.ready_to_check, shape.ready, shape.name .. ": ready_to_check")
+      local again = tlaplus.generate_cfg(shape.lines)
+      assert_eq(again, body, shape.name .. ": regeneration is identical")
+    end
+  end
+end)
+
+test("generate_cfg writes PROPERTY for named temporal conjuncts and keeps INVARIANT for []P", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "Inv == x >= 0",
+    "Done == x = 2",
+    "Reaches == <>Done",
+    "Resp == Inv ~> Done",
+    "Mono == [][x' >= x]_x",
+    "FairProp == WF_x(Next)",
+    "Safe == []Inv",
+    "THEOREM Spec => (Reaches /\\ Resp)",
+    "THEOREM Spec => Safe /\\ Mono",
+    "THEOREM Spec => FairProp",
+    "THEOREM Spec => []Inv",
+    "THEOREM Spec => Reaches",
+  }))
+  assert_eq(
+    body,
+    with_hint(table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "INVARIANT Inv",
+      "PROPERTY Reaches",
+      "PROPERTY Resp",
+      "PROPERTY Mono",
+      "PROPERTY FairProp",
+    }, "\n"))
+  )
+  assert_eq(table.concat(meta.invariants, ","), "Inv")
+  assert_eq(table.concat(meta.properties, ","), "Reaches,Resp,Mono,FairProp")
+end)
+
+test("generate_cfg writes a hint for an inline temporal claim and none for state or action names", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "Inv == x >= 0",
+    "Act == x' >= x",
+    "THEOREM Spec => <>(x = 2)",
+    "THEOREM Spec => [](<>(x = 2))",
+    "THEOREM Spec => Inv",
+    "THEOREM Spec => Act",
+    "THEOREM Spec => [](Act)",
+  }))
+  assert_eq(
+    body,
+    with_hint(table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "\\* THEOREM claims <>(x = 2): define an operator and list it under PROPERTY",
+      "\\* THEOREM claims [](<>(x = 2)): define an operator and list it under PROPERTY",
+      "\\* THEOREM claims [](Act): Act is an action formula, not an INVARIANT",
+    }, "\n"))
+  )
+  assert_eq(#meta.properties, 0)
+  assert_eq(#meta.invariants, 0)
+end)
+
+test("generate_cfg orders INVARIANT, hints, then PROPERTY without duplicates", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body = tlaplus.generate_cfg(spec_module({
+    "Inv == x >= 0",
+    "Live == <>(x = 2)",
+    "THEOREM Spec => Live",
+    "THEOREM Spec => [](Inv /\\ (x < 9))",
+    "THEOREM Spec => Live /\\ []Inv",
+  }))
+  assert_eq(
+    body,
+    with_hint(table.concat({
+      "SPECIFICATION Spec",
+      "",
+      "INVARIANT Inv",
+      "\\* THEOREM claims [](x < 9): define an operator to check it as INVARIANT",
+      "PROPERTY Live",
+    }, "\n"))
+  )
+end)
+
+-- A composed spec adds fairness to a safety spec defined elsewhere.
+local function fair_module(extra)
+  local lines = {
+    "---- MODULE Fair ----",
+    "VARIABLE x",
+    "vars == <<x>>",
+    "Init == x = 0",
+    "Next == x' = (x + 1) % 3",
+    "Safety == Init /\\ [][Next]_vars",
+  }
+  vim.list_extend(lines, extra)
+  table.insert(lines, "====")
+  return lines
+end
+
+test("generate_cfg picks a composed spec that adds fairness to a safety spec", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(fair_module({ "FairSpec == Safety /\\ WF_vars(Next)" }))
+  assert_eq(body, with_hint("SPECIFICATION FairSpec"))
+  assert_eq(meta.spec_name, "FairSpec")
+  assert_eq(meta.init_name, "Init")
+  assert_eq(meta.next_name, "Next")
+
+  local chain = tlaplus.generate_cfg(fair_module({
+    "FairSpec == Safety /\\ WF_vars(Next)",
+    "Stronger == FairSpec /\\ []<>(x = 2)",
+  }))
+  assert_eq(chain, with_hint("SPECIFICATION Stronger"))
+end)
+
+test("generate_cfg composed spec needs a spec name and otherwise only temporal conjuncts", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(fair_module({
+    "Plain == Safety /\\ (x = 0)",
+    "Other == Init /\\ WF_vars(Next)",
+  }))
+  assert_eq(body, with_hint("SPECIFICATION Safety"))
+  assert_eq(meta.spec_name, "Safety")
+end)
+
+test("generate_cfg prefers a spec nothing else builds on, then Spec by name, then file order", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  -- Spec is the base of FairSpec, so FairSpec wins even though it is not named Spec.
+  local built_on = tlaplus.generate_cfg({
+    "---- MODULE B ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "Spec == Init /\\ [][Next]_x",
+    "FairSpec == Spec /\\ WF_x(Next)",
+    "====",
+  })
+  assert_eq(built_on, with_hint("SPECIFICATION FairSpec"))
+
+  -- FairSpec builds on Safety2, not on Spec: both are tops, so Spec wins by name.
+  local unrelated, unrelated_meta = tlaplus.generate_cfg({
+    "---- MODULE U ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "Init2 == x = 1",
+    "Next2 == x' = x + 1",
+    "Safety2 == Init2 /\\ [][Next2]_x",
+    "FairSpec == Safety2 /\\ WF_x(Next2)",
+    "Spec == Init /\\ [][Next]_x",
+    "====",
+  })
+  assert_eq(unrelated, with_hint("SPECIFICATION Spec"))
+  assert_eq(unrelated_meta.init_name, "Init")
+
+  -- No Spec and two unrelated tops: file order.
+  local first = tlaplus.generate_cfg({
+    "---- MODULE F ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "Init2 == x = 1",
+    "Next2 == x' = x + 1",
+    "AlphaSpec == Init /\\ [][Next]_x",
+    "Safety2 == Init2 /\\ [][Next2]_x",
+    "BetaSpec == Safety2 /\\ WF_x(Next2)",
+    "====",
+  })
+  assert_eq(first, with_hint("SPECIFICATION AlphaSpec"))
+end)
+
+test("generate_cfg keeps SPECIFICATION, never INIT/NEXT, when PROPERTY relies on fairness", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(fair_module({
+    "FairSpec == Safety /\\ WF_vars(Next)",
+    "Reaches2 == <>(x = 2)",
+    "THEOREM FairSpec => Reaches2",
+  }))
+  assert_eq(live_entry_lines(body)[1], "SPECIFICATION FairSpec")
+  assert_eq(#live_entry_lines(body), 1)
+  assert_eq(count_plain(body, "INIT "), 0)
+  assert_eq(count_plain(body, "NEXT "), 0)
+  assert_eq(table.concat(meta.properties, ","), "Reaches2")
+end)
+
+test("generate_cfg hints about dropped fairness only when the output is INIT/NEXT", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body = tlaplus.generate_cfg({
+    "---- MODULE NoSpec ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "Fair == WF_x(Next)",
+    "Other == SF_x(Next)",
+    "====",
+  })
+  assert_eq(
+    body,
+    with_hint(
+      "INIT Init\nNEXT Next\n\\* fairness in Fair: INIT/NEXT drops fairness; use SPECIFICATION"
+    )
+  )
+  local with_spec = tlaplus.generate_cfg(spec_module({ "Fair == WF_x(Next)" }))
+  assert_eq(count_plain(with_spec, "fairness in"), 0)
+  local no_fairness = tlaplus.generate_cfg({
+    "---- MODULE Plain ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "====",
+  })
+  assert_eq(count_plain(no_fairness, "fairness in"), 0)
+end)
+
+test("generate_cfg composes on a LOCAL base spec but never writes a LOCAL spec", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE L ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "LOCAL Safety == Init /\\ [][Next]_x",
+    "Spec == Safety /\\ WF_x(Next)",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Spec"))
+  assert_eq(meta.init_name, "Init")
+  assert_eq(meta.next_name, "Next")
+
+  local only_local = tlaplus.generate_cfg({
+    "---- MODULE L2 ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "LOCAL Safety == Init /\\ [][Next]_x",
+    "====",
+  })
+  assert_eq(only_local, with_hint("INIT Init\nNEXT Next"))
+end)
+
+test("generate_cfg keeps a public spec selectable when only a LOCAL spec builds on it", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(fair_module({ "LOCAL InternalFair == Safety /\\ WF_vars(Next)" }))
+  assert_eq(body, with_hint("SPECIFICATION Safety"))
+  assert_eq(meta.spec_name, "Safety")
+
+  -- Safety -> LOCAL Mid -> FairSpec (public): FairSpec is still the top.
+  local chain = tlaplus.generate_cfg(fair_module({
+    "LOCAL Mid == Safety /\\ WF_vars(Next)",
+    "FairSpec == Mid /\\ SF_vars(Next)",
+  }))
+  assert_eq(chain, with_hint("SPECIFICATION FairSpec"))
+end)
+
+test("generate_cfg does not write a spec that has a safety box as an extra conjunct", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local module = {
+    "---- MODULE Boxed ----",
+    "EXTENDS Naturals",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = (x + 1) % 3",
+    "TypeOK == x \\in 0..2",
+    "Spec == Init /\\ [][Next]_x /\\ []TypeOK",
+    "====",
+  }
+  local body, meta = tlaplus.generate_cfg(module)
+  assert_eq(body, with_hint("INIT Init\nNEXT Next\n\nINVARIANT TypeOK"))
+  assert_eq(meta.spec_name, nil)
+
+  -- Another valid spec in the module is used instead.
+  local alt = vim.list_extend(vim.list_slice(module, 1, #module - 1), { "Alt == Init /\\ [][Next]_x", "====" })
+  assert_eq(tlaplus.generate_cfg(alt), with_hint("SPECIFICATION Alt\n\nINVARIANT TypeOK"))
+
+  -- A named conjunct that is a conjunction of safety boxes counts too.
+  local named = tlaplus.generate_cfg({
+    "---- MODULE Boxed2 ----",
+    "EXTENDS Naturals",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = (x + 1) % 3",
+    "Inv1 == x >= 0",
+    "Inv2 == x < 3",
+    "BothBox == []Inv1 /\\ []Inv2",
+    "Spec == Init /\\ [][Next]_x /\\ BothBox",
+    "====",
+  })
+  assert_eq(named, with_hint("INIT Init\nNEXT Next"))
+
+  local composed = tlaplus.generate_cfg(fair_module({
+    "Inv1 == x >= 0",
+    "Inv2 == x < 3",
+    "BothBox == []Inv1 /\\ []Inv2",
+    "WithBoxes == Safety /\\ BothBox",
+  }))
+  assert_eq(composed, with_hint("SPECIFICATION Safety"))
+end)
+
+test("generate_cfg does not list an operator that takes arguments under PROPERTY", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local body, meta = tlaplus.generate_cfg(spec_module({
+    "P(a) == <>(x = a)",
+    "THEOREM Spec => P",
+  }))
+  assert_eq(count_plain(body, "PROPERTY"), 0, "no live PROPERTY line")
+  assert_eq(body, with_hint("SPECIFICATION Spec"))
+  assert_eq(#meta.properties, 0)
+end)
+
+test("generate_cfg does not blame a PROPERTY for dropped fairness", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local module = {
+    "---- MODULE P ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = x",
+    "RECURSIVE Loop1, Loop2",
+    "Loop1 == Loop2",
+    "Loop2 == Loop1",
+    "FairProp == WF_x(Next)",
+    "Wrapper == FairProp /\\ Loop1 /\\ <>(x = 1)",
+    "THEOREM Spec => Wrapper",
+    "====",
+  }
+  local body, meta = bounded(tlaplus.generate_cfg, module)
+  assert_eq(body, with_hint("INIT Init\nNEXT Next\n\nPROPERTY Wrapper"))
+  assert_eq(table.concat(meta.properties, ","), "Wrapper")
+
+  -- A fairness definition that no claim reaches is still reported.
+  local other = vim.list_extend(vim.list_slice(module, 1, #module - 1), { "Assume == SF_x(Next)", "====" })
+  assert_eq(
+    bounded(tlaplus.generate_cfg, other),
+    with_hint(
+      "INIT Init\nNEXT Next\n\\* fairness in Assume: INIT/NEXT drops fairness; use SPECIFICATION\n\nPROPERTY Wrapper"
+    )
+  )
+end)
+
+test("generate_cfg does not compose a spec with a safety box such as []TypeOK", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  local boxed = tlaplus.generate_cfg(fair_module({
+    "TypeOK == x \\in 0..2",
+    "SafeSpec == Safety /\\ []TypeOK",
+  }))
+  assert_eq(boxed, with_hint("SPECIFICATION Safety\n\nINVARIANT TypeOK"))
+
+  local through_name = tlaplus.generate_cfg(fair_module({
+    "TypeOK == x \\in 0..2",
+    "Boxed == [](TypeOK /\\ x >= 0)",
+    "ViaName == Safety /\\ Boxed",
+  }))
+  assert_eq(through_name, with_hint("SPECIFICATION Safety\n\nINVARIANT TypeOK"))
+
+  local mixed = tlaplus.generate_cfg(fair_module({
+    "TypeOK == x \\in 0..2",
+    "FairBoxed == Safety /\\ WF_vars(Next) /\\ []TypeOK",
+  }))
+  assert_eq(mixed, with_hint("SPECIFICATION Safety\n\nINVARIANT TypeOK"))
+end)
+
+test("generate_cfg still composes fairness and liveness conjuncts", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  for _, extra in ipairs({
+    "WF_vars(Next)",
+    "SF_vars(Next) /\\ WF_vars(Next)",
+    "[]<>(x = 2)",
+    "<>(x = 2)",
+    "((x = 0) ~> (x = 2))",
+    "\\A i \\in {1} : WF_vars(Next)",
+  }) do
+    local body = tlaplus.generate_cfg(fair_module({ "Composed == Safety /\\ " .. extra }))
+    assert_eq(body, with_hint("SPECIFICATION Composed"), extra)
+  end
+end)
+
+test("generate_cfg regex fallback does not write PROPERTY lines", function()
+  local body, meta = tlaplus.generate_cfg({
+    "---- MODULE Broken ----",
+    "VARIABLE x",
+    "Init == x = 0",
+    "Next == x' = /\\ +",
+    "Spec == Init /\\ [][Next]_x",
+    "Live == <>(x = 2)",
+    "THEOREM Spec => Live",
+    "====",
+  })
+  assert_eq(body, with_hint("SPECIFICATION Spec"))
+  assert_eq(#meta.properties, 0)
 end)
 
 test("init_cfg creates sibling .cfg, respects existing file unless force=true", function()
@@ -594,7 +1952,7 @@ test("init_cfg creates sibling .cfg, respects existing file unless force=true", 
     assert(paths ~= nil, "init_cfg should return paths")
     assert(meta ~= nil and meta.ready_to_check == true, "Demo.tla should be ready_to_check")
     assert_eq(vim.fn.filereadable(cfg_file), 1, "Demo.cfg should be created")
-    assert_eq(table.concat(vim.fn.readfile(cfg_file), "\n"), "INIT Init\nNEXT Next")
+    assert_eq(table.concat(vim.fn.readfile(cfg_file), "\n"), with_hint("INIT Init\nNEXT Next"))
 
     -- Modify cfg and verify force=false preserves it
     vim.fn.writefile({ "INIT CustomInit", "NEXT CustomNext" }, cfg_file)
@@ -606,7 +1964,7 @@ test("init_cfg creates sibling .cfg, respects existing file unless force=true", 
     -- Verify force=true overwrites it
     local paths3, meta3 = tlaplus.init_cfg(buf, { open = false, force = true })
     assert(paths3 ~= nil and meta3 ~= nil, "force=true should regenerate cfg")
-    assert_eq(table.concat(vim.fn.readfile(cfg_file), "\n"), "INIT Init\nNEXT Next")
+    assert_eq(table.concat(vim.fn.readfile(cfg_file), "\n"), with_hint("INIT Init\nNEXT Next"))
   end)
 
   if buf and vim.api.nvim_buf_is_valid(buf) then
@@ -812,10 +2170,6 @@ test("align_definitions handles nil, empty, and definition-free input", function
   local no_defs = { "---- MODULE Empty ----", "EXTENDS Integers", "====" }
   assert_eq(table.concat(tlaplus.align_definitions(no_defs), "\n"), table.concat(no_defs, "\n"))
 end)
-
-local function has_tlaplus_parser()
-  return pcall(vim.treesitter.get_string_parser, "---- MODULE P ----\n====", "tlaplus")
-end
 
 test("align_definitions aligns whole module, inlines bullet lists, and ignores strings/comments", function()
   if not has_tlaplus_parser() then
