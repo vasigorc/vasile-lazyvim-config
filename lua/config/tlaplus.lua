@@ -2054,6 +2054,12 @@ local function pass_align_block_comments(lines, root)
     end
     local open_col = #open_prefix
 
+    -- Code after the closing delimiter would move along with the comment, and
+    -- TLA+ groups bulleted lists by column.
+    if ec > 0 and not (out[last_row + 1] or ""):sub(ec + 1):match("^%s*$") then
+      return
+    end
+
     local cont_rows = {}
     local min_indent = math.huge
     local all_boxed = true
@@ -2092,10 +2098,17 @@ local function pass_align_block_comments(lines, root)
       return
     end
 
-    local delta = 0
+    -- Back-to-back boxes parse as one block_comment and can start at different
+    -- columns, so align each row on its own instead of shifting them together.
     if all_boxed then
-      delta = open_col - min_indent
-    elseif all_starred and has_star_body then
+      for _, r in ipairs(cont_rows) do
+        out[r + 1] = open_prefix .. out[r + 1]:gsub("^ +", "")
+      end
+      return
+    end
+
+    local delta = 0
+    if all_starred and has_star_body then
       delta = (open_col + 1) - min_indent
     elseif last_trimmed:match("^%*%)%s*$") then
       delta = open_col - last_indent

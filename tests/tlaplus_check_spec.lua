@@ -2624,6 +2624,84 @@ test("align_definitions aligns multi-line block comments while preserving inner 
   assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"), "block comment alignment must be idempotent")
 end)
 
+test("align_definitions aligns back-to-back boxed comments that start at different columns", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  -- Adjacent boxes with no blank line between them parse as one block_comment.
+  local input = {
+    "---- MODULE Adjacent ----",
+    "VARIABLES x, y",
+    "THEOREM x => y",
+    "(*********)",
+    "  (* one   *)",
+    "  (*********)",
+    "(***********)",
+    "(* two     *)",
+    "(***********)",
+    "",
+    "Init ==",
+    "    /\\ x = 0",
+    "    (*********)",
+    "  (* three *)",
+    "  (*********)",
+    "(*********)",
+    "    /\\ y = 0",
+    "====",
+  }
+  local expected = {
+    "---- MODULE Adjacent ----",
+    "VARIABLES x, y",
+    "THEOREM x => y",
+    "(*********)",
+    "(* one   *)",
+    "(*********)",
+    "(***********)",
+    "(* two     *)",
+    "(***********)",
+    "",
+    "Init == /\\ x = 0",
+    "        (*********)",
+    "        (* three *)",
+    "        (*********)",
+    "        (*********)",
+    "        /\\ y = 0",
+    "====",
+  }
+  local once = tlaplus.align_definitions(input)
+  assert_eq(table.concat(once, "\n"), table.concat(expected, "\n"), "adjacent boxes mismatch")
+  local twice = tlaplus.align_definitions(once)
+  assert_eq(table.concat(twice, "\n"), table.concat(expected, "\n"), "adjacent boxes must be idempotent")
+end)
+
+test("align_definitions leaves block comments alone when code follows the closing delimiter", function()
+  if not has_tlaplus_parser() then
+    return
+  end
+  -- Moving these comments would move the first bullet out of its list's column.
+  local input = {
+    "---- MODULE Trailing ----",
+    "VARIABLES a, b, c",
+    "Boxed ==",
+    "       (*********)",
+    "  (* one   *) \\/ a",
+    "              \\/ b /\\ c",
+    "Prose ==",
+    "       (*",
+    "   two",
+    "  *) \\/ a",
+    "     \\/ b /\\ c",
+    "====",
+  }
+  local function sexpr(lines)
+    local source = table.concat(lines, "\n") .. "\n"
+    return vim.treesitter.get_string_parser(source, "tlaplus"):parse()[1]:root():sexpr()
+  end
+  local once = tlaplus.align_definitions(input)
+  assert_eq(sexpr(once), sexpr(input), "trailing code must keep its parse tree")
+  assert_eq(table.concat(once, "\n"), table.concat(input, "\n"), "trailing code must not move")
+end)
+
 test("lua/plugins/tlaplus.lua binds buffer-local <leader>ss to snacks.picker.treesitter for tla only", function()
   local plugin_spec_path = vim.fs.joinpath(repo_root, "lua", "plugins", "tlaplus.lua")
   local specs = dofile(plugin_spec_path)
