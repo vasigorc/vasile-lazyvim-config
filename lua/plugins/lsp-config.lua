@@ -14,8 +14,16 @@ return {
         ruby_lsp = {
           mason = false,
         },
+        -- rubocop and sorbet go through Bundler to run the versions in the
+        -- project's Gemfile.lock, not the newest ones in GEM_HOME.
+        -- ruby_lsp doesn't need this: it builds its own bundle.
+        rubocop = {
+          mason = false,
+          cmd = { "bundle", "exec", "rubocop", "--lsp" },
+        },
         sorbet = {
           mason = false,
+          cmd = { "bundle", "exec", "srb", "tc", "--lsp" },
           handlers = {
             ["textDocument/publishDiagnostics"] = function(err, result, ctx, config)
               if result and result.uri and not result.uri:match("^%w+://") then

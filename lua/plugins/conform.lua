@@ -16,6 +16,13 @@ return {
         ruby = { "rubocop" },
         eruby = { "erb_format" },
       },
+      formatters = {
+        -- Run the version in the project's Gemfile.lock
+        rubocop = {
+          command = "bundle",
+          prepend_args = { "exec", "rubocop" },
+        },
+      },
     },
   },
 }
