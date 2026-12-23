@@ -62,8 +62,8 @@ source ~/.zshrc
 rbenv install 3.4.8
 rbenv global 3.4.8
 
-# Install required gems
-gem install rubocop sonargraph
+# Install the language server (rubocop and sorbet come from each project's Gemfile)
+gem install ruby-lsp
 ```
 
 - [Optional: for TLA+] External dependencies for tree-sitter highlighting and TLC model checking:
