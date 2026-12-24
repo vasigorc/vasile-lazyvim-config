@@ -25,29 +25,31 @@ return {
   {
     "nvim-treesitter/nvim-treesitter",
     opts = function(_, opts)
-      -- Add asciidoc to ensure_installed
-      if not opts.ensure_installed then
-        opts.ensure_installed = {}
-      end
-      if not vim.tbl_contains(opts.ensure_installed, "asciidoc") then
-        table.insert(opts.ensure_installed, "asciidoc")
-      end
-
-      -- Configure the asciidoc parser
-      if not opts.parsers then
-        opts.parsers = {}
-      end
-      opts.parsers.asciidoc = {
-        install_info = {
-          url = "https://github.com/cathaysia/tree-sitter-asciidoc",
-          files = { "parser.c" },
-          branch = "master",
-          generate_requires_npm = true,
-        },
-        filetype = "asciidoc",
-      }
+      opts.ensure_installed = opts.ensure_installed or {}
+      vim.list_extend(opts.ensure_installed, { "asciidoc", "asciidoc_inline" })
     end,
     init = function()
+      -- nvim-treesitter doesn't ship AsciiDoc, so register its parsers here.
+      -- Block and inline markup are separate grammars in the same repo.
+      vim.api.nvim_create_autocmd("User", {
+        group = vim.api.nvim_create_augroup("asciidoc_parsers", { clear = true }),
+        pattern = "TSUpdate",
+        callback = function()
+          local parsers = require("nvim-treesitter.parsers")
+          for _, lang in ipairs({ "asciidoc", "asciidoc_inline" }) do
+            local dir = "tree-sitter-" .. lang
+            parsers[lang] = {
+              install_info = {
+                url = "https://github.com/cathaysia/tree-sitter-asciidoc",
+                revision = "882e43173427b831cd0d98ab3525501bed6ea214",
+                location = dir,
+                queries = dir .. "/queries",
+              },
+            }
+          end
+        end,
+      })
+
       -- File type detection
       vim.filetype.add({
         extension = {
