@@ -47,7 +47,7 @@ return {
         filetype = "asciidoc",
       }
     end,
-    config = function()
+    init = function()
       -- File type detection
       vim.filetype.add({
         extension = {
